@@ -2,6 +2,24 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.2.0] - 2026-12-01
+
+- RepeatMasker intervals on the same chromosome are merged before overlap, so stacked repeats are counted once. `track` and `browser` header lines are skipped.
+- Clipping a residual terminal exon rewrites `intron_structure` with the exons. Consecutive introns must leave a non-empty internal exon.
+- An unstranded leak locus uses the nearest gene on either strand for the close-gene filter.
+- The same transcript or gene id on different chromosomes is kept as separate records. A GTF `start` of 0 is rejected.
+- Spliced counts match the transcript's own introns. Class-code overlap ties break on transcript id.
+- Coverage scans cap the intergenic gap window. `require_unique_nh` applies inside that scan.
+- `species: auto` does not treat the default mouse assembly as evidence when the GTF file exists and is uninformative. Invalid config YAML raises `TxNovaError`. Config paths expand `~`. `hexamer_noncoding_max` must be at most `hexamer_coding_min`.
+- Junction support is read as text, so a count of `5` is not parsed as `5.0`. A `.` strand in a stranded library uses the nearest gene on either strand for distance.
+- ESMFold skips peptides longer than the public limit. Locus ids that are not safe filenames are rejected. Structure HTML escapes captions and CSS sizes. Fold and UniProt requests stay on HTTPS.
+- Foldseek ignores null alignment blocks and keeps a mean pLDDT of 0. An empty structure table still writes `function.tsv`.
+- phyloP and phastCons scores are clipped to the queried interval. Mitochondrial `MT` is sent to UCSC as `chrM`.
+- Staging directories include the hostname, so another machine's directory is left in place. Stamps are replaced atomically. A corrupt stamp does not crash resume.
+- Shared-locus output is left untouched when the table did not change, and is skipped when `control_max` is absent. Resume keeps the gate table from before shared loci are removed.
+- A sample sheet that is empty, has a blank BAM path, or has `replicate` below 1 raises `TxNovaError`. DESeq reports that it needs at least two control and two treat samples.
+- The in-repo Bioconda recipe records the published 0.1.13 sdist sha256.
+
 ## [0.1.13] - 2026-11-11
 
 - Residual terminal extension honors `quantify.require_unique_nh`. Residual stamps also include `min_mapq`, `skip_duplicate`, and `require_unique_nh`.

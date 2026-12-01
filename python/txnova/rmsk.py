@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 from pathlib import Path
 
 from txnova.errors import TxNovaError
@@ -9,7 +10,8 @@ from txnova.errors import TxNovaError
 
 def _chrom_key(name: str) -> str:
     n = str(name)
-    n = n.removeprefix("chr")
+    if n.lower().startswith("chr"):
+        n = n[3:]
     if n.upper() in {"M", "MT"}:
         return "MT"
     return n
@@ -32,32 +34,53 @@ def parse_exons(exon_structure: str) -> list[tuple[int, int]]:
     return out
 
 
-def load_rmsk(path: Path) -> dict[str, list[tuple[int, int, str]]]:
+def _merge_intervals(ivs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ivs:
+        return []
+    ivs.sort()
+    merged: list[tuple[int, int]] = [ivs[0]]
+    for s, e in ivs[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def load_rmsk(path: Path) -> dict[str, list[tuple[int, int]]]:
     path = Path(path)
     if not path.is_file():
         raise TxNovaError(f"RepeatMasker BED not found: {path}")
-    by: dict[str, list[tuple[int, int, str]]] = {}
+    raw: dict[str, list[tuple[int, int]]] = {}
     try:
-        fh = path.open()
+        fh = path.open(encoding="utf-8", errors="replace")
     except OSError as e:
         raise TxNovaError(f"RepeatMasker BED not found: {path}") from e
     with fh:
-        for line in fh:
-            if not line.strip() or line.startswith("#"):
+        for i, line in enumerate(fh, start=1):
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith(("track ", "browser "))
+            ):
                 continue
-            p = line.rstrip("\n").split("\t")
+            p = line.rstrip("\r\n").split("\t")
             if len(p) < 3:
                 continue
-            chrom, start, end = p[0], int(p[1]), int(p[2])
-            fam = p[4] if len(p) > 4 else (p[3] if len(p) > 3 else "")
-            rec = (start, end, fam)
-            ck = _chrom_key(chrom)
-            by.setdefault(ck, []).append(rec)
-            if chrom != ck:
-                by.setdefault(chrom, []).append(rec)
-    for chrom in by:
-        by[chrom].sort()
-    return by
+            try:
+                start, end = int(p[1]), int(p[2])
+            except ValueError as e:
+                if i == 1:
+                    continue
+                raise TxNovaError(f"RepeatMasker BED {path} line {i}: invalid coordinates") from e
+            if end <= start:
+                continue
+            ck = _chrom_key(p[0])
+            raw.setdefault(ck, []).append((start, end))
+    return {ck: _merge_intervals(ivs) for ck, ivs in raw.items()}
 
 
 def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
@@ -68,20 +91,25 @@ def rmsk_frac(
     chrom: str,
     exon_structure: str,
     length_nt: int,
-    idx: dict[str, list[tuple[int, int, str]]],
+    idx: dict[str, list[tuple[int, int]]],
 ) -> float:
     if length_nt <= 0:
         return 0.0
     intervals = idx.get(_chrom_key(chrom), []) or idx.get(chrom, [])
     if not intervals:
         return 0.0
+    starts = [iv[0] for iv in intervals]
     total = 0
     for es, ee in parse_exons(exon_structure):
         e0, e1 = es - 1, ee
-        for rs, re, _fam in intervals:
-            if re <= e0:
-                continue
+        # Merged intervals are disjoint and sorted by start (and therefore end).
+        pos = bisect.bisect_right(starts, e0)
+        j = max(0, pos - 1)
+        while j < len(intervals):
+            rs, re = intervals[j]
             if rs >= e1:
                 break
-            total += _overlap(e0, e1, rs, re)
-    return total / length_nt
+            if re > e0:
+                total += _overlap(e0, e1, rs, re)
+            j += 1
+    return min(1.0, total / length_nt)

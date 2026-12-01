@@ -159,8 +159,8 @@ and `candidates.unnamed.tsv` differ from the final table.
 3D structure models for the **top 30** gene-like loci (`gene_rank.tsv`) —
 AlphaFold DB lookups for named loci, ESMFold predictions for unnamed peptides.
 Open `fold/index.html` for an interactive viewer (colored by pLDDT confidence);
-`fold/function.tsv` adds UniProt curated function (named loci) or Foldseek
-fold-similarity hits (unnamed loci). Only produced when `coding.enabled` and
+`fold/function.tsv` adds Foldseek fold-similarity hits for every folded PDB
+model and UniProt curated function when a UniProt accession exists. Only produced when `coding.enabled` and
 `coding.fold` are both `true`. Other loci are not folded.
 
 ## `run.json`

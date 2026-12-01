@@ -5,7 +5,8 @@
 //! ignore RAM.
 
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -52,8 +53,12 @@ pub fn parse_meminfo_available(text: &str) -> Option<u64> {
 
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let key = parts.next()?;
-        let val: u64 = parts.next()?.parse().ok()?;
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
         match key {
             "MemAvailable:" => mem_available_kb = Some(val),
             "MemFree:" => mem_free_kb = Some(val),
@@ -201,27 +206,69 @@ where
     }
     let cap = bam_worker_cap(requested, n);
     let limiter = AdaptiveLimiter::new(cap);
-    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    std::thread::scope(|scope| -> Result<()> {
-        let handles: Vec<_> = (0..n)
-            .map(|i| {
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let out: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
+    let first_err: Mutex<Option<CoreError>> = Mutex::new(None);
+
+    let n_threads = cap.min(n).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
                 let work = &work;
                 let limiter = &limiter;
+                let next_idx = &next_idx;
+                let aborted = &aborted;
+                let out = &out;
+                let first_err = &first_err;
                 scope.spawn(move || {
-                    let _slot = limiter.acquire();
-                    work(i).map(|v| (i, v))
+                    loop {
+                        if aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::AcqRel);
+                        if i >= n {
+                            break;
+                        }
+                        let _slot = limiter.acquire();
+                        if aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match work(i) {
+                            Ok(v) => {
+                                let mut guard = out.lock().unwrap();
+                                guard[i] = Some(v);
+                            }
+                            Err(e) => {
+                                aborted.store(true, Ordering::Release);
+                                let mut err_guard = first_err.lock().unwrap();
+                                if err_guard.is_none() {
+                                    *err_guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
                 })
             })
             .collect();
         for h in handles {
-            let (i, v) = h
-                .join()
-                .unwrap_or_else(|_| Err(CoreError::fail("BAM worker panicked")))?;
-            out[i] = Some(v);
+            if h.join().is_err() {
+                aborted.store(true, Ordering::Release);
+                let mut err_guard = first_err.lock().unwrap();
+                if err_guard.is_none() {
+                    *err_guard = Some(CoreError::fail("BAM worker panicked"));
+                }
+            }
         }
-        Ok(())
-    })?;
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
     Ok(out
+        .into_inner()
+        .unwrap()
         .into_iter()
         .map(|x| x.expect("worker slot filled"))
         .collect())

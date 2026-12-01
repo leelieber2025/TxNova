@@ -16,6 +16,7 @@ genome:
   annotation_version: M39              # human: e.g. v47
   assembly: GRCm39                     # human: GRCh38
   naming_annotation: null          # optional comprehensive GTF to name class-u loci the run annotation omitted
+  rmsk_bed: null                   # optional RepeatMasker BED (chrom start end name family)
 
 samples: samples.tsv
 
@@ -84,6 +85,12 @@ def write_init_files(config_path: Path, samples_path: Path) -> None:
         samples_ref = str(samples_resolved.relative_to(cfg_dir))
     except ValueError:
         samples_ref = str(samples_resolved)
-    body = CONFIG_TEMPLATE.replace("samples: samples.tsv", f"samples: {samples_ref}")
+    if any(ch in samples_ref for ch in (" ", ":", "#", '"', "'", "\t")):
+        import json
+
+        samples_yaml = json.dumps(samples_ref)
+    else:
+        samples_yaml = samples_ref
+    body = CONFIG_TEMPLATE.replace("samples: samples.tsv", f"samples: {samples_yaml}")
     config_path.write_text(body, encoding="utf-8")
     samples_path.write_text(SAMPLES_TEMPLATE, encoding="utf-8")

@@ -73,9 +73,16 @@ fn run_preflight_inner(
 
     let mut groups = HashMap::<String, usize>::new();
     let mut strands = BTreeSet::<String>::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
     for s in &input.samples {
         if s.sample_id.is_empty() {
             return fail_report(report, "sample_id is empty".into());
+        }
+        if !seen_ids.insert(s.sample_id.clone()) {
+            return fail_report(
+                report,
+                format!("duplicate sample_id {:?} in sample sheet", s.sample_id),
+            );
         }
         if !s.group.is_empty() && s.group != "control" && s.group != "treat" {
             return fail_report(

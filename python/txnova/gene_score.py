@@ -88,6 +88,13 @@ def junction_min(value: Any) -> int | None:
         part = part.strip()
         if part.isdigit() or (part.startswith("-") and part[1:].isdigit()):
             vals.append(int(part))
+        else:
+            try:
+                f = float(part)
+                if f.is_integer():
+                    vals.append(int(f))
+            except ValueError:
+                pass
     if not vals:
         return None
     return min(vals)
@@ -99,8 +106,6 @@ def chrom_class(chrom: Any) -> str:
     probe = raw if _PRIMARY.match(raw) else f"chr{key}"
     if key.upper() != "MT" and _PRIMARY.match(probe):
         return "primary"
-    if raw.lower() in {"chry"} and not _PRIMARY.match(probe):
-        return "chrY"
     if _UNPLACED.match(raw) or _UNPLACED.match(key) or (raw and not raw.lower().startswith("chr")):
         return "unplaced"
     return "other"
@@ -188,7 +193,7 @@ def stage1_score(rec: dict[str, Any]) -> tuple[float, list[str]]:
     if dist is not None and dist >= 5000:
         score += min(10.0, math.log10(dist + 1))
     any_d = _num(rec.get("nearest_any_distance_bp"))
-    if any_d is not None and 0 < any_d < 200:
+    if any_d is not None and 0 <= any_d < 200:
         score -= 8
         flags.append("close_any")
 
@@ -228,7 +233,11 @@ def _collect(tables: list[Path]) -> pd.DataFrame:
     for i, p in enumerate(tables):
         if not p.is_file() or p.stat().st_size == 0:
             continue
-        df = pd.read_csv(p, sep="\t")
+        df = pd.read_csv(
+            p,
+            sep="\t",
+            dtype={"junction_support": str, "donors": str, "acceptors": str},
+        )
         if df.empty:
             continue
         df = df.copy()
@@ -254,7 +263,12 @@ def rank_loci(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out["gene_score"] = scores
     out["gene_flags"] = flags
-    out = out.sort_values(["gene_score", "n_exons", "length_nt"], ascending=False)
+    sort_cols = ["gene_score", "n_exons", "length_nt"]
+    sort_asc = [False, False, False]
+    if "locus_id" in out.columns:
+        sort_cols.append("locus_id")
+        sort_asc.append(True)
+    out = out.sort_values(sort_cols, ascending=sort_asc)
     out["gene_rank"] = range(1, len(out) + 1)
     return out
 
@@ -272,14 +286,19 @@ def _annotate_function(
     out: dict[str, dict[str, Any]] = {}
     for rec in recs:
         locus = str(rec.get("locus_id") or "")
-        cons_kw = {"genome": genome}
         if fetch is not None:
-            cons_kw["fetch"] = fetch
-        cons = score_conservation(
-            str(rec.get("chrom") or ""),
-            parse_exons(rec.get("exon_structure")),
-            **cons_kw,
-        )
+            cons = score_conservation(
+                str(rec.get("chrom") or ""),
+                parse_exons(rec.get("exon_structure")),
+                genome=genome,
+                fetch=fetch,
+            )
+        else:
+            cons = score_conservation(
+                str(rec.get("chrom") or ""),
+                parse_exons(rec.get("exon_structure")),
+                genome=genome,
+            )
         pep = peptides.get(locus, "")
         hits: list[dict] = []
         err = ""

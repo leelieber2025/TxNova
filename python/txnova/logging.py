@@ -7,10 +7,10 @@ import sys
 
 def setup_logging(verbose: bool = False) -> None:
     env = os.environ.get("TXNOVA_LOG", "").strip().lower()
-    if env in {"debug", "info", "warning", "error"}:
-        level_name = env
-    elif verbose:
+    if verbose:
         level_name = "debug"
+    elif env in {"debug", "info", "warning", "error"}:
+        level_name = env
     else:
         level_name = "info"
     level = getattr(logging, level_name.upper())

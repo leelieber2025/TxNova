@@ -32,11 +32,16 @@ def parse_stringtie_transcripts(path: Path) -> list[dict]:
                 cov = float(attrs["cov"]) if attrs.get("cov") else None
             except ValueError:
                 cov = None
+            try:
+                start_i = int(cols[3])
+                end_i = int(cols[4])
+            except ValueError:
+                continue
             rows.append(
                 {
                     "chrom": cols[0],
-                    "start": int(cols[3]),
-                    "end": int(cols[4]),
+                    "start": start_i,
+                    "end": end_i,
                     "strand": cols[6],
                     "cov": cov,
                 }
@@ -96,9 +101,12 @@ def attach_assembly_evidence(
                 cand[c] = pd.Series(dtype=object)
         write_candidates(cand, cand_path, rows)
         return
-    by_sample = {
-        r.sample_id: parse_stringtie_transcripts(assembly_dir / f"{r.sample_id}.gtf") for r in rows
-    }
+    by_sample: dict[str, dict[str, list[dict]]] = {}
+    for r in rows:
+        chrom_map: dict[str, list[dict]] = {}
+        for tx in parse_stringtie_transcripts(assembly_dir / f"{r.sample_id}.gtf"):
+            chrom_map.setdefault(tx["chrom"], []).append(tx)
+        by_sample[r.sample_id] = chrom_map
     controls = {r.sample_id for r in rows if r.group == "control"}
     treats = {r.sample_id for r in rows if r.group == "treat"}
 
@@ -114,7 +122,9 @@ def attach_assembly_evidence(
         max_delta = 0
         row: dict = {}
         for r in rows:
-            hits = _hits_for_locus(by_sample[r.sample_id], chrom, start, end, strand, unstranded)
+            hits = _hits_for_locus(
+                by_sample[r.sample_id].get(chrom, []), chrom, start, end, strand, unstranded
+            )
             proposed = bool(hits)
             row[f"{r.sample_id}_assembled"] = proposed
             row[f"{r.sample_id}_asm_n_isoforms"] = len(hits)
@@ -139,6 +149,7 @@ def attach_assembly_evidence(
         row["asm_span_max_delta_bp"] = max_delta if assembled else ""
         extra.append(row)
 
-    out = pd.concat([cand.reset_index(drop=True), pd.DataFrame(extra)], axis=1)
+    base = cand.drop(columns=[c for c in extra_cols if c in cand.columns]).reset_index(drop=True)
+    out = pd.concat([base, pd.DataFrame(extra)], axis=1)
     write_candidates(out, cand_path, rows)
     log.info("assembly evidence on %s candidates", len(out))

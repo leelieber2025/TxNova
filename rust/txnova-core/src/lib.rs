@@ -49,7 +49,7 @@ fn preflight_bams(
     fasta: &str,
     annotation_gtf: &str,
 ) -> PyResult<Py<PyDict>> {
-    let report = preflight::run_preflight(samples_json, fasta, annotation_gtf);
+    let report = py.allow_threads(|| preflight::run_preflight(samples_json, fasta, annotation_gtf));
     let value =
         serde_json::to_value(&report).map_err(|e| PyErr::new::<TxNovaError, _>(e.to_string()))?;
     json_dict(py, value)
@@ -63,8 +63,9 @@ fn classify_gtfs(
     out_tsv: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let (n_transcripts, n_u) =
-        classcode::classify_gtfs(merged_gtf, ref_gtf, out_tsv, cfg_json).map_err(map_err)?;
+    let (n_transcripts, n_u) = py
+        .allow_threads(|| classcode::classify_gtfs(merged_gtf, ref_gtf, out_tsv, cfg_json))
+        .map_err(map_err)?;
     json_dict(
         py,
         serde_json::json!({ "n_transcripts": n_transcripts, "n_u": n_u }),
@@ -84,17 +85,20 @@ fn structure_scan(
     out_tsv: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let n = structure::structure_scan(
-        merged_gtf,
-        ref_gtf,
-        class_tsv,
-        representatives_tsv,
-        fasta,
-        samples_json,
-        out_tsv,
-        cfg_json,
-    )
-    .map_err(map_err)?;
+    let n = py
+        .allow_threads(|| {
+            structure::structure_scan(
+                merged_gtf,
+                ref_gtf,
+                class_tsv,
+                representatives_tsv,
+                fasta,
+                samples_json,
+                out_tsv,
+                cfg_json,
+            )
+        })
+        .map_err(map_err)?;
     json_dict(py, serde_json::json!({ "n_loci_scanned": n }))
 }
 
@@ -106,8 +110,9 @@ fn quantify_gtf(
     out_dir: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let (n_transcripts, n_loci, dropped_fragments) =
-        quantify::quantify_gtf(merged_gtf, samples_json, out_dir, cfg_json).map_err(map_err)?;
+    let (n_transcripts, n_loci, dropped_fragments) = py
+        .allow_threads(|| quantify::quantify_gtf(merged_gtf, samples_json, out_dir, cfg_json))
+        .map_err(map_err)?;
     json_dict(
         py,
         serde_json::json!({
@@ -126,8 +131,9 @@ fn leak_scan(
     out_tsv: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let (n, dropped_fragments) =
-        leak::leak_scan(merged_gtf, samples_json, out_tsv, cfg_json).map_err(map_err)?;
+    let (n, dropped_fragments) = py
+        .allow_threads(|| leak::leak_scan(merged_gtf, samples_json, out_tsv, cfg_json))
+        .map_err(map_err)?;
     json_dict(
         py,
         serde_json::json!({ "n_leak": n, "dropped_fragments": dropped_fragments }),
@@ -144,15 +150,18 @@ fn scan_orfs(
     peptides_fa: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let n = orf::scan_orfs(
-        fasta,
-        merged_gtf,
-        representatives_tsv,
-        out_tsv,
-        peptides_fa,
-        cfg_json,
-    )
-    .map_err(map_err)?;
+    let n = py
+        .allow_threads(|| {
+            orf::scan_orfs(
+                fasta,
+                merged_gtf,
+                representatives_tsv,
+                out_tsv,
+                peptides_fa,
+                cfg_json,
+            )
+        })
+        .map_err(map_err)?;
     json_dict(py, serde_json::json!({ "n_orfs": n }))
 }
 
@@ -164,8 +173,9 @@ fn extend_terminals(
     samples_json: &str,
     cfg_json: &str,
 ) -> PyResult<Py<PyDict>> {
-    let n =
-        terminal::extend_terminals(loci_tsv, out_tsv, samples_json, cfg_json).map_err(map_err)?;
+    let n = py
+        .allow_threads(|| terminal::extend_terminals(loci_tsv, out_tsv, samples_json, cfg_json))
+        .map_err(map_err)?;
     json_dict(py, serde_json::json!({ "n_loci": n }))
 }
 

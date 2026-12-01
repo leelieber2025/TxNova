@@ -13,7 +13,9 @@ struct FaiRec {
 }
 
 fn fai_path(fasta: &Path) -> PathBuf {
-    Path::new(&format!("{}.fai", fasta.display())).to_path_buf()
+    let mut s = fasta.as_os_str().to_os_string();
+    s.push(".fai");
+    PathBuf::from(s)
 }
 
 fn parse_fai(fai: &Path) -> Result<Vec<(String, FaiRec)>> {
@@ -52,13 +54,20 @@ fn parse_fai(fai: &Path) -> Result<Vec<(String, FaiRec)>> {
         let linewidth: u64 = p[4].parse().map_err(|_| {
             CoreError::fail(format!("{} line {}: invalid linewidth", fai.display(), i + 1))
         })?;
+        if linebases == 0 || linewidth < linebases {
+            return Err(CoreError::fail(format!(
+                "{} line {}: invalid linebases/linewidth ({linebases}/{linewidth})",
+                fai.display(),
+                i + 1
+            )));
+        }
         out.push((
             p[0].to_string(),
             FaiRec {
                 length,
                 offset,
-                linebases: linebases.max(1),
-                linewidth: linewidth.max(1),
+                linebases,
+                linewidth,
             },
         ));
     }

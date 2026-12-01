@@ -10,7 +10,7 @@ author = "Zhao Li (李钊)"
 copyright = f"{datetime.now():%Y}, {author}"
 repository_url = "https://github.com/leelieber2025/TxNova"
 default_branch = "main"
-release = "0.1.13"
+release = "0.2.0"
 version = release
 
 html_context = {
@@ -55,7 +55,7 @@ exclude_patterns = [
     "requirements.txt",
     ".ipynb_checkpoints",
 ]
-needs_sphinx = "5.0"
+needs_sphinx = "7.0"
 nitpicky = False
 
 html_theme = "sphinx_book_theme"

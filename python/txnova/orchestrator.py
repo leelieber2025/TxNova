@@ -317,12 +317,14 @@ def _run_discovery(
             "require_unique_nh": cfg.quantify.require_unique_nh,
         },
     }
+    residual_ran = False
     if not (
         stamp_matches(stamps / "residual.json", residual_fp)
         and residual_path.is_file()
         and residual_gtf.is_file()
         and (cand_dir / RESIDUAL_STATS).is_file()
     ):
+        residual_ran = True
         write_residuals(
             leak_path,
             residual_path,
@@ -463,11 +465,14 @@ def _run_discovery(
         "rmsk_bed": str(rmsk_path) if rmsk_path is not None else None,
         "cfg": cfg.filters.model_dump(mode="json", by_alias=True),
     }
+    gates_raw_path = cand_dir / ".candidates.gates.pre_shared.tsv"
+    gates_ran = False
     if not (
         stamp_matches(stamps / "gates.json", gates_fp)
         and gates_path.is_file()
         and unnamed_path.is_file()
     ):
+        gates_ran = True
         apply_gates(
             cfg,
             rows,
@@ -485,6 +490,8 @@ def _run_discovery(
             assembly,
             unstranded=all(r.strandedness == "unstranded" for r in rows),
         )
+        # Preserve pre-exclusion gate rows so resume never loses shared loci.
+        gates_raw_path.write_bytes(gates_path.read_bytes())
         write_stamp(stamps / "gates.json", gates_fp)
     else:
         log.info("stamp hit gates")
@@ -514,30 +521,21 @@ def _run_discovery(
         coding_src = gates_path
         _copy_candidate_view(gates_path, de_view, rows)
 
-    _apply_naming(cfg, rows, [unnamed_path, gates_path, de_view])
-
     shared_path = cand_dir / SHARED_FILENAME
-    write_shared(
-        residual=residual_path,
-        structure_tables=[unnamed_path, gates_path],
-        dest=shared_path,
-    )
-    _apply_naming(cfg, rows, [shared_path])
+    shared_src = gates_raw_path if gates_raw_path.is_file() else gates_path
+    if gates_ran or residual_ran or not shared_path.is_file():
+        write_shared(
+            residual=residual_path,
+            structure_tables=[unnamed_path, shared_src],
+            dest=shared_path,
+        )
+    _apply_naming(cfg, rows, [unnamed_path, gates_path, de_view, shared_path])
     exclude_shared_from_finals(gates_path, shared_path, rows)
     exclude_shared_from_finals(de_view, shared_path, rows)
-
-    annotate_leak(
-        leak_path,
-        gates=gates_path,
-        unnamed=unnamed_path,
-        candidates=de_view,
-        shared=shared_path,
-        residual=residual_path,
-    )
-
-    # Annotation adds report columns to the residual input.
-    residual_fp["inputs"] = path_fingerprint([leak_path, *residual_gtfs, fai_path])
-    write_stamp(stamps / "residual.json", residual_fp)
+    if cfg.de.enabled and (quant_dir / "de.tsv").is_file() and de_view.is_file():
+        # Refresh de stamp after in-place naming / shared exclusion so resume hits cleanly.
+        de_fp["inputs"] = path_fingerprint([quant_dir / "locus_counts.tsv", gates_path])
+        write_stamp(stamps / "de.json", de_fp)
 
     if cfg.coding.enabled:
         hex_path = resolve_hexamer_table(cfg)
@@ -548,11 +546,12 @@ def _run_discovery(
             "hexamer_coding_min": cfg.coding.hexamer_coding_min,
             "hexamer_noncoding_max": cfg.coding.hexamer_noncoding_max,
         }
+        coding_inputs = [p for p in (coding_src, unnamed_path, shared_path) if p.is_file()]
         coding_fp = {
             **fp_base,
             "step": "coding",
             "engine": engine,
-            "inputs": path_fingerprint([coding_src, unnamed_path]),
+            "inputs": path_fingerprint(coding_inputs),
             "cfg": coding_cfg,
             "hexamer": path_fingerprint([hex_path]),
             "require_orf": cfg.coding.require_orf,
@@ -564,7 +563,7 @@ def _run_discovery(
             and cand_path.is_file()
             and unnamed_path.is_file()
         ):
-            _write_union_reps([coding_src, unnamed_path], final_reps)
+            _write_union_reps([coding_src, unnamed_path, shared_path], final_reps)
             core.scan_orfs(
                 str(cfg.genome.fasta),
                 str(universe),
@@ -582,38 +581,60 @@ def _run_discovery(
                 rows,
                 filter_orf=False,
             )
-            # Add coding columns to the unnamed table as well.
-            coding_fp["inputs"] = path_fingerprint([coding_src, unnamed_path])
+            if shared_path.is_file():
+                _join_coding(
+                    cfg,
+                    shared_path,
+                    cand_dir / "orfs.tsv",
+                    shared_path,
+                    rows,
+                    filter_orf=False,
+                )
+            # Refresh inputs after in-place coding enrichment.
+            coding_inputs = [p for p in (coding_src, unnamed_path, shared_path) if p.is_file()]
+            coding_fp["inputs"] = path_fingerprint(coding_inputs)
             write_stamp(stamps / "coding.json", coding_fp)
         else:
             log.info("stamp hit coding")
-        orfs_tsv = cand_dir / "orfs.tsv"
-        if shared_path.is_file() and orfs_tsv.is_file():
-            _join_coding(
-                cfg,
-                shared_path,
-                orfs_tsv,
-                shared_path,
-                rows,
-                filter_orf=False,
-            )
     else:
         _copy_candidate_view(coding_src, cand_path, rows)
     exclude_shared_from_finals(cand_path, shared_path, rows)
 
+    annotate_leak(
+        leak_path,
+        gates=gates_path,
+        unnamed=unnamed_path,
+        candidates=cand_path,
+        shared=shared_path,
+        residual=residual_path,
+    )
+
+    # Annotation adds report columns to the residual input.
+    residual_fp["inputs"] = path_fingerprint([leak_path, *residual_gtfs, fai_path])
+    write_stamp(stamps / "residual.json", residual_fp)
+
     rank_path = cand_dir / GENE_RANK_FILENAME
-    rank_inputs = [p for p in (unnamed_path, cand_path, cand_dir / "peptides.fa") if p.is_file()]
+    rank_pep = (
+        cand_dir / "peptides.fa"
+        if cfg.coding.orphan and (cand_dir / "peptides.fa").is_file()
+        else None
+    )
+    rank_inputs = [p for p in (unnamed_path, cand_path, rank_pep) if p is not None and p.is_file()]
     rank_fp = {
         **fp_base,
         "step": "gene_rank",
         "inputs": path_fingerprint(rank_inputs),
-        "cfg": {"report_n": REPORT_N, "assembly": cfg.genome.assembly},
+        "cfg": {
+            "report_n": REPORT_N,
+            "assembly": cfg.genome.assembly,
+            "orphan": cfg.coding.orphan,
+        },
     }
     if not (stamp_matches(stamps / "gene_rank.json", rank_fp) and rank_path.is_file()):
         write_gene_rank(
             [unnamed_path, cand_path],
             rank_path,
-            peptides_fa=cand_dir / "peptides.fa" if (cand_dir / "peptides.fa").is_file() else None,
+            peptides_fa=rank_pep,
             assembly=cfg.genome.assembly,
         )
         write_stamp(stamps / "gene_rank.json", rank_fp)
@@ -627,8 +648,15 @@ def _run_discovery(
         fold_fp = {
             **fp_base,
             "step": "fold",
-            "inputs": path_fingerprint([peptides_fa, rank_path]),
-            "cfg": {"min_orf_aa": cfg.coding.min_orf_aa, "fold": True, "top_n": REPORT_N},
+            "inputs": path_fingerprint(
+                [p for p in (peptides_fa, rank_path, unnamed_path, cand_path) if p.is_file()]
+            ),
+            "cfg": {
+                "min_orf_aa": cfg.coding.min_orf_aa,
+                "fold": True,
+                "top_n": REPORT_N,
+                "species": cfg.species,
+            },
         }
         if not (
             stamp_matches(stamps / "fold.json", fold_fp) and (fold_dir / "index.html").is_file()
@@ -684,7 +712,8 @@ def _run_discovery(
 
     n_cand = 0
     if cand_path.is_file():
-        n_cand = max(0, sum(1 for _ in cand_path.open()) - 1)
+        with cand_path.open(encoding="utf-8", errors="replace") as fh:
+            n_cand = max(0, sum(1 for _ in fh) - 1)
     n_tx, n_u = _class_metrics(class_tsv)
     n_struct_err = n_structure_error_loci(struct_tsv)
     n_deg = _residual_degenerate(cand_dir / RESIDUAL_STATS)
@@ -889,7 +918,8 @@ def write_report_from_outputs(cfg: TxNovaConfig) -> Path:
     cand = cfg.output_dir / "candidates" / "candidates.tsv"
     n = 0
     if cand.is_file():
-        n = max(0, sum(1 for _ in cand.open()) - 1)
+        with cand.open(encoding="utf-8", errors="replace") as fh:
+            n = max(0, sum(1 for _ in fh) - 1)
     md = render_report(cfg, rows, report, n_candidates=n)
     html = render_html(cfg, rows, report, n_candidates=n)
     return write_report(cfg, md, html)

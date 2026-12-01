@@ -62,6 +62,7 @@ genome:
   annotation_version: M39              # or the human GENCODE version
   assembly: GRCm39                     # GRCh38 for human
   naming_annotation: null              # optional; see Configuration reference
+  rmsk_bed: null                       # optional RepeatMasker BED
 ```
 
 Mouse: GENCODE comprehensive M39 / GRCm39. Human: GENCODE comprehensive on

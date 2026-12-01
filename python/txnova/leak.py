@@ -33,6 +33,17 @@ def _read_table(path: Path) -> pd.DataFrame:
     return df if df is not None else pd.DataFrame()
 
 
+def _write_if_changed(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        try:
+            if dest.read_text(encoding="utf-8") == text:
+                return
+        except OSError:
+            pass
+    dest.write_text(text, encoding="utf-8")
+
+
 def write_shared(
     *,
     residual: Path,
@@ -40,7 +51,6 @@ def write_shared(
     dest: Path,
 ) -> pd.DataFrame:
     """Structure-pass loci whose harvest junctions are also in control."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
     res = _read_table(residual)
     frames: list[pd.DataFrame] = []
     for p in structure_tables:
@@ -49,17 +59,17 @@ def write_shared(
             continue
         frames.append(df)
     if not frames:
-        dest.write_text("locus_id\n", encoding="utf-8")
+        _write_if_changed(dest, "locus_id\n")
         return pd.DataFrame()
     src = pd.concat(frames, ignore_index=True)
     src = src.drop_duplicates("locus_id", keep="first")
-    if res.empty or "residual_id" not in res.columns:
-        dest.write_text("\t".join(src.columns.astype(str)) + "\n", encoding="utf-8")
+    if res.empty or "residual_id" not in res.columns or "control_max" not in res.columns:
+        _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
         return pd.DataFrame(columns=list(src.columns))
-    ctrl = pd.to_numeric(res.get("control_max"), errors="coerce").fillna(0)
+    ctrl = pd.to_numeric(res["control_max"], errors="coerce").fillna(0)
     shared_res = res.loc[ctrl > 0].copy()
     if shared_res.empty:
-        dest.write_text("\t".join(src.columns.astype(str)) + "\n", encoding="utf-8")
+        _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
         return pd.DataFrame(columns=list(src.columns))
     ids = set(shared_res["residual_id"].astype(str))
     out = src.loc[src["locus_id"].astype(str).isin(ids)].copy()
@@ -69,12 +79,11 @@ def write_shared(
         mapped = extra[keep]
         for col in keep:
             out[f"residual_{col}"] = out["locus_id"].astype(str).map(mapped[col])
-    dest.parent.mkdir(parents=True, exist_ok=True)
     if out.empty:
-        dest.write_text("\t".join(src.columns.astype(str)) + "\n", encoding="utf-8")
+        _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
         log.info("shared splice table: 0 loci")
         return out
-    out.to_csv(dest, sep="\t", index=False)
+    _write_if_changed(dest, out.to_csv(sep="\t", index=False, na_rep="NA"))
     log.info("shared splice table: %s structure-pass loci also in control", len(out))
     return out
 
@@ -148,12 +157,18 @@ def annotate_leak(
 
     def _ids(rec: dict) -> list[str]:
         out: list[str] = []
+        raw_s = rec.get("start")
+        raw_e = rec.get("end")
         try:
             key = (
-                str(rec.get("chrom") or ""),
-                int(rec.get("start")),
-                int(rec.get("end")),
-                str(rec.get("strand") or "."),
+                (
+                    str(rec.get("chrom") or ""),
+                    int(raw_s),
+                    int(raw_e),
+                    str(rec.get("strand") or "."),
+                )
+                if raw_s is not None and raw_e is not None
+                else None
             )
         except (TypeError, ValueError):
             key = None

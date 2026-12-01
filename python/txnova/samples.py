@@ -40,10 +40,13 @@ def can_run_de(rows: list[SampleRow]) -> bool:
 
 
 def load_samples(path: Path) -> list[SampleRow]:
-    path = path.resolve()
+    path = path.expanduser().resolve()
     if not path.is_file():
         raise TxNovaError(f"sample sheet not found: {path}")
-    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    try:
+        df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError) as e:
+        raise TxNovaError(f"cannot read sample sheet {path}: {e}") from e
     missing = [c for c in REQUIRED_COLS if c not in df.columns]
     if missing:
         raise TxNovaError(f"sample sheet missing columns: {missing}")
@@ -72,17 +75,22 @@ def load_samples(path: Path) -> list[SampleRow]:
         if strand not in {"unstranded", "fr", "rf"}:
             raise TxNovaError(f"line {i}: strandedness must be unstranded|fr|rf, got {strand!r}")
         bam_raw = str(rec["bam"]).strip()
-        bam = Path(bam_raw)
+        if not bam_raw:
+            raise TxNovaError(f"line {i}: bam path is empty")
+        bam = Path(bam_raw).expanduser()
         if not bam.is_absolute():
             bam = (path.parent / bam).resolve()
         rep_raw = str(rec.get("replicate", "")).strip()
+        key = group or "_cohort"
         if rep_raw:
             try:
                 replicate = int(rep_raw)
             except ValueError as e:
                 raise TxNovaError(f"line {i}: replicate must be an integer") from e
+            if replicate < 1:
+                raise TxNovaError(f"line {i}: replicate must be >= 1, got {replicate}")
+            group_ord[key] = max(group_ord.get(key, 0), replicate)
         else:
-            key = group or "_cohort"
             group_ord[key] = group_ord.get(key, 0) + 1
             replicate = group_ord[key]
         rows.append(

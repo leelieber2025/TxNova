@@ -162,7 +162,7 @@ pip install -e ".[dev]"
 ## `coding.fold` / `coding.orphan` steps are slow or warn about network failures
 
 Both make outbound calls to public APIs (AlphaFold DB, ESMFold, UniProt,
-UCSC, EBI HMMER) and are on by default. They're fail-soft — a network error
+Foldseek, UCSC, EBI HMMER) and are on by default. They're fail-soft — a network error
 is recorded as a warning, not a fatal error — but on a slow connection or an
 offline cluster node they add real wall-clock time. Only the top 30
 gene-like loci are folded. Set `coding.fold: false`

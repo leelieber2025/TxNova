@@ -10,6 +10,7 @@ use crate::coverage::{aligned_blocks, nh_is_unique, pass_read, strand_ok};
 use crate::error::{CoreError, Result};
 use crate::fasta;
 use crate::gtf::write_tsv;
+use crate::sys_mem;
 use rust_htslib::bam::Read;
 use serde::Deserialize;
 use std::fs::File;
@@ -45,6 +46,8 @@ struct Cfg {
     fasta: Option<String>,
     #[serde(default = "d_unique")]
     require_unique_nh: bool,
+    #[serde(default)]
+    threads: usize,
 }
 
 fn d_mapq() -> u8 {
@@ -227,69 +230,143 @@ pub fn extend_terminals(
     let mut lefts = vec![0u64; loci.len()];
     let mut rights = vec![0u64; loci.len()];
 
-    let mut readers: Vec<(rust_htslib::bam::IndexedReader, bool, String, String)> = Vec::new();
-    for sample in &samples.samples {
-        let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
-        let reader = bam::open_indexed(Path::new(&sample.bam))?;
-        readers.push((
-            reader,
-            skip,
-            sample.strandedness.clone(),
-            sample.bam.clone(),
-        ));
-    }
-
     let contig_len = match &cfg.fasta {
         Some(p) => fasta::fai_map(&fasta::load_fai(Path::new(p))?),
         None => std::collections::HashMap::new(),
     };
 
+    let reach = cfg.max_terminal_nt.saturating_add(1);
+    type FlankWindows = (Option<(u64, u64)>, Option<(u64, u64)>);
+    // Precompute small left/right flanking windows per locus (never allocate the intron).
+    let windows: Vec<FlankWindows> = loci
+        .iter()
+        .map(|loc| {
+            let max_pos = contig_len.get(&loc.chrom).copied();
+            let left_win = if loc.intron_start <= 1 {
+                None
+            } else {
+                let le = loc.intron_start - 1;
+                let ls = loc.intron_start.saturating_sub(reach).max(1);
+                let le = match max_pos {
+                    Some(ln) => le.min(ln),
+                    None => le,
+                };
+                if ls <= le {
+                    Some((ls, le))
+                } else {
+                    None
+                }
+            };
+            let right_win = {
+                let rs = loc.intron_end.saturating_add(1);
+                let re = loc.intron_end.saturating_add(reach);
+                let re = match max_pos {
+                    Some(ln) => re.min(ln),
+                    None => re,
+                };
+                if rs <= re {
+                    Some((rs, re))
+                } else {
+                    None
+                }
+            };
+            (left_win, right_win)
+        })
+        .collect();
+
+    // Scan each sample in parallel via run_bam_jobs (avoids opening all BAMs at once).
+    let per_sample = sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
+        let sample = &samples.samples[si];
+        let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
+        let mut reader = bam::open_indexed(Path::new(&sample.bam))?;
+        let mut sample_depths: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(loci.len());
+        for (i, loc) in loci.iter().enumerate() {
+            let (lwin, rwin) = windows[i];
+            let mut ldepth = match lwin {
+                Some((ls, le)) => vec![0u32; (le - ls + 1) as usize],
+                None => Vec::new(),
+            };
+            if let Some((ls, le)) = lwin {
+                add_depth(
+                    &mut reader,
+                    Path::new(&sample.bam),
+                    &loc.chrom,
+                    ls,
+                    le,
+                    &mut ldepth,
+                    &sample.strandedness,
+                    loc.strand,
+                    cfg.min_mapq,
+                    skip,
+                    cfg.require_unique_nh,
+                )?;
+            }
+            let mut rdepth = match rwin {
+                Some((rs, re)) => vec![0u32; (re - rs + 1) as usize],
+                None => Vec::new(),
+            };
+            if let Some((rs, re)) = rwin {
+                add_depth(
+                    &mut reader,
+                    Path::new(&sample.bam),
+                    &loc.chrom,
+                    rs,
+                    re,
+                    &mut rdepth,
+                    &sample.strandedness,
+                    loc.strand,
+                    cfg.min_mapq,
+                    skip,
+                    cfg.require_unique_nh,
+                )?;
+            }
+            sample_depths.push((ldepth, rdepth));
+        }
+        Ok(sample_depths)
+    })?;
+
     for (i, loc) in loci.iter().enumerate() {
-        let reach = cfg.max_terminal_nt.saturating_add(1);
-        let win_s = loc.intron_start.saturating_sub(reach).max(1);
-        let mut win_e = loc.intron_end.saturating_add(reach);
-        if let Some(&ln) = contig_len
-            .get(&loc.chrom)
-            .or_else(|| contig_len.get(loc.chrom.strip_prefix("chr").unwrap_or(&loc.chrom)))
-        {
-            win_e = win_e.min(ln);
-        }
-        let mut depth = vec![0u32; (win_e - win_s + 1) as usize];
-        for (reader, skip, strandedness, bam_path) in readers.iter_mut() {
-            add_depth(
-                reader,
-                Path::new(bam_path),
-                &loc.chrom,
-                win_s,
-                win_e,
-                &mut depth,
-                strandedness,
-                loc.strand,
-                cfg.min_mapq,
-                *skip,
-                cfg.require_unique_nh,
-            )?;
-        }
-        let left_origin = loc.intron_start.saturating_sub(1).max(1);
-        let right_origin = loc.intron_end.saturating_add(1);
-        lefts[i] = walk_terminal(
-            &depth,
-            win_s,
-            left_origin,
-            -1,
-            cfg.max_terminal_nt,
-            cfg.min_depth,
-            cfg.max_gap_nt,
-        );
-        rights[i] = walk_terminal(
-            &depth,
-            win_s,
-            right_origin,
-            1,
-            cfg.max_terminal_nt,
-            cfg.min_depth,
-            cfg.max_gap_nt,
-        );
+        let (lwin, rwin) = windows[i];
+        lefts[i] = match lwin {
+            Some((ls, le)) => {
+                let mut pooled = vec![0u32; (le - ls + 1) as usize];
+                for s in &per_sample {
+                    for (acc, &v) in pooled.iter_mut().zip(s[i].0.iter()) {
+                        *acc = acc.saturating_add(v);
+                    }
+                }
+                walk_terminal(
+                    &pooled,
+                    ls,
+                    le,
+                    -1,
+                    cfg.max_terminal_nt,
+                    cfg.min_depth,
+                    cfg.max_gap_nt,
+                )
+            }
+            None => loc.intron_start,
+        };
+        rights[i] = match rwin {
+            Some((rs, re)) => {
+                let mut pooled = vec![0u32; (re - rs + 1) as usize];
+                for s in &per_sample {
+                    for (acc, &v) in pooled.iter_mut().zip(s[i].1.iter()) {
+                        *acc = acc.saturating_add(v);
+                    }
+                }
+                walk_terminal(
+                    &pooled,
+                    rs,
+                    rs,
+                    1,
+                    cfg.max_terminal_nt,
+                    cfg.min_depth,
+                    cfg.max_gap_nt,
+                )
+            }
+            None => loc.intron_end,
+        };
     }
 
     let mut rows = Vec::with_capacity(loci.len());

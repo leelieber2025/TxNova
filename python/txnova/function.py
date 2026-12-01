@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -31,17 +32,60 @@ MAX_EVALUE = 1e-3
 TOP_N = 5
 
 
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+FUNCTION_COLUMNS = [
+    "locus_id",
+    "gene",
+    "uniprot",
+    "source",
+    "mean_plddt",
+    "curated_function",
+    "fold_description",
+    "fold_target",
+    "fold_db",
+    "fold_evalue",
+    "fold_prob",
+    "fold_seq_id",
+    "n_hits",
+    "error",
+]
+
+
+def _clean_val(v: object) -> object:
+    if v is None:
+        return ""
+    if isinstance(v, float) and pd.isna(v):
+        return ""
+    return v
+
+
 def _http_json(url: str, timeout: int = 60) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in _RETRYABLE_STATUS or attempt == 2:
+                raise
+            time.sleep(min(8, 2**attempt))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+            if attempt == 2:
+                raise
+            time.sleep(min(8, 2**attempt))
+    assert last is not None
+    raise last  # pragma: no cover
 
 
 def uniprot_function(acc: str) -> str:
     if not acc:
         return ""
     try:
-        data = _http_json(UNIPROT.format(acc=acc), timeout=45)
+        q_acc = urllib.parse.quote(acc, safe="")
+        data = _http_json(UNIPROT.format(acc=q_acc), timeout=45)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
         log.warning("UniProt function failed for %s: %s", acc, e)
         return ""
@@ -59,14 +103,20 @@ def uniprot_function(acc: str) -> str:
 def _parse_hits(payload: dict) -> list[dict]:
     out: list[dict] = []
     for block in payload.get("results") or []:
+        if not isinstance(block, dict):
+            continue
         db = str(block.get("db") or "")
-        aln = block.get("alignments") or []
-        if aln and isinstance(aln[0], list):
-            aln = aln[0]
-        for h in aln:
+        raw_aln = block.get("alignments") or []
+        entries: list[dict] = []
+        for item in raw_aln:
+            if isinstance(item, list):
+                entries.extend(x for x in item if isinstance(x, dict))
+            elif isinstance(item, dict):
+                entries.append(item)
+        for h in entries:
             try:
-                ev = float(h.get("eval"))
-                prob = float(h.get("prob"))
+                ev = float(h.get("eval"))  # type: ignore[arg-type]
+                prob = float(h.get("prob"))  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 continue
             if prob < MIN_PROB or ev > MAX_EVALUE:
@@ -102,9 +152,10 @@ def _multipart(fields: list[tuple[str, str]], files: list[tuple[str, Path]]) -> 
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
         )
     for name, path in files:
+        safe_name = path.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
         header = (
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; '
-            f'filename="{path.name}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+            f'filename="{safe_name}"\r\nContent-Type: application/octet-stream\r\n\r\n'
         )
         chunks.append(header.encode())
         chunks.append(path.read_bytes())
@@ -136,9 +187,10 @@ def foldseek_search(pdb: Path, *, timeout_s: int = 180) -> list[dict]:
     tid = ticket.get("id")
     if not tid:
         raise RuntimeError(f"no Foldseek ticket: {ticket}")
+    q_tid = urllib.parse.quote(str(tid), safe="")
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        st = _http_json(FS_STATUS.format(tid=tid), timeout=30)
+        st = _http_json(FS_STATUS.format(tid=q_tid), timeout=30)
         status = str(st.get("status") or "").upper()
         if status in {"COMPLETE", "COMPLETED"}:
             break
@@ -147,28 +199,38 @@ def foldseek_search(pdb: Path, *, timeout_s: int = 180) -> list[dict]:
         time.sleep(3)
     else:
         raise TimeoutError(f"Foldseek timed out for {pdb.name}")
-    payload = _http_json(FS_RESULT.format(tid=tid), timeout=90)
+    payload = _http_json(FS_RESULT.format(tid=q_tid), timeout=90)
     return _parse_hits(payload)
 
 
 def annotate_structures(fold_dir: Path) -> pd.DataFrame:
     table = fold_dir / "structures.tsv"
     if not table.is_file() or table.stat().st_size == 0:
-        return pd.DataFrame()
-    src = pd.read_csv(table, sep="\t")
+        out = pd.DataFrame(columns=FUNCTION_COLUMNS)
+        out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
+        return out
+    try:
+        src = pd.read_csv(table, sep="\t")
+    except pd.errors.EmptyDataError:
+        out = pd.DataFrame(columns=FUNCTION_COLUMNS)
+        out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
+        return out
     if src.empty:
-        return src
+        out = pd.DataFrame(columns=FUNCTION_COLUMNS)
+        out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
+        return out
     rows: list[dict] = []
     for rec in src.to_dict(orient="records"):
-        pdb = Path(str(rec.get("pdb") or ""))
-        locus = str(rec.get("locus_id") or "")
-        acc = str(rec.get("uniprot") or "")
+        pdb_raw = str(_clean_val(rec.get("pdb")))
+        pdb = Path(pdb_raw) if pdb_raw else Path()
+        locus = str(_clean_val(rec.get("locus_id")))
+        acc = str(_clean_val(rec.get("uniprot")))
         if acc in {"", "nan", "NA"}:
             acc = ""
         curated = uniprot_function(acc) if acc else ""
         hits: list[dict] = []
         err = ""
-        if pdb.is_file():
+        if pdb_raw and pdb.is_file():
             try:
                 hits = foldseek_search(pdb)[:TOP_N]
                 log.info("%s Foldseek %s hits", locus, len(hits))
@@ -179,10 +241,10 @@ def annotate_structures(fold_dir: Path) -> pd.DataFrame:
         rows.append(
             {
                 "locus_id": locus,
-                "gene": rec.get("gene") or "",
+                "gene": _clean_val(rec.get("gene")),
                 "uniprot": acc,
-                "source": rec.get("source") or "",
-                "mean_plddt": rec.get("mean_plddt") or "",
+                "source": _clean_val(rec.get("source")),
+                "mean_plddt": _clean_val(rec.get("mean_plddt")),
                 "curated_function": curated,
                 "fold_description": top.get("description") or "",
                 "fold_target": top.get("target") or "",
@@ -194,9 +256,9 @@ def annotate_structures(fold_dir: Path) -> pd.DataFrame:
                 "error": err,
             }
         )
-        if hits:
+        if hits and locus and "/" not in locus and "\\" not in locus and ".." not in locus:
             hit_path = fold_dir / f"{locus}.foldseek.tsv"
             pd.DataFrame(hits).to_csv(hit_path, sep="\t", index=False)
-    out = pd.DataFrame(rows)
+    out = pd.DataFrame(rows, columns=FUNCTION_COLUMNS)
     out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
     return out

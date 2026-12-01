@@ -53,8 +53,10 @@ pub fn aligned_blocks(rec: &Record) -> Vec<(u64, u64)> {
         match c {
             Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
                 let n = *n as i64;
-                out.push((pos as u64, (pos + n - 1) as u64));
-                pos += n;
+                if n >= 1 {
+                    out.push((pos as u64, (pos + n - 1) as u64));
+                    pos += n;
+                }
             }
             Cigar::Del(n) | Cigar::RefSkip(n) => pos += *n as i64,
             Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
@@ -190,18 +192,13 @@ fn unique_key(rec: &Record, require_unique_nh: bool) -> Option<Vec<u8>> {
     if !nh_is_unique(rec, require_unique_nh) {
         return None;
     }
-    match nh(rec) {
-        Some(1) => Some(rec.qname().to_vec()),
-        _ => {
-            let mut k = rec.qname().to_vec();
-            k.push(0);
-            k.extend(rec.pos().to_le_bytes());
-            k.push(0);
-            k.extend(format!("{}", rec.cigar()).into_bytes());
-            Some(k)
-        }
-    }
+    // Secondary and supplementary alignments are already excluded by pass_read,
+    // so qname uniquely identifies a fragment and deduplicates overlapping PE mates.
+    Some(rec.qname().to_vec())
 }
+
+/// Cap gap depth scan window so gene deserts (e.g. 50 Mb) cannot cause OOM.
+const MAX_GAP_SCAN_BP: u64 = 250_000;
 
 #[allow(clippy::too_many_arguments)]
 pub fn scan_locus_sample(
@@ -223,11 +220,22 @@ pub fn scan_locus_sample(
         .tid(chrom.as_bytes())
         .ok_or_else(|| CoreError::fail(format!("BAM has no contig {chrom}")))?;
 
-    let fetch_start = match gap {
+    // Clamp the scanned gap portion to MAX_GAP_SCAN_BP adjacent to the locus.
+    let scanned_gap = gap.map(|(g0, g1)| {
+        if g1 < g0 || g1 - g0 < MAX_GAP_SCAN_BP {
+            (g0, g1)
+        } else if g1 <= t.start() {
+            (g1.saturating_sub(MAX_GAP_SCAN_BP - 1).max(g0), g1)
+        } else {
+            (g0, g0.saturating_add(MAX_GAP_SCAN_BP - 1).min(g1))
+        }
+    });
+
+    let fetch_start = match scanned_gap {
         Some((g0, _)) => g0.min(t.start()),
         None => t.start(),
     };
-    let fetch_end = match gap {
+    let fetch_end = match scanned_gap {
         Some((_, g1)) => g1.max(t.end()),
         None => t.end(),
     };
@@ -265,6 +273,9 @@ pub fn scan_locus_sample(
             continue;
         }
         if !strand_ok(&rec, strandedness, t.strand) {
+            continue;
+        }
+        if !nh_is_unique(&rec, require_unique_nh) {
             continue;
         }
         if let Some(key) = unique_key(&rec, require_unique_nh) {
@@ -313,27 +324,30 @@ pub fn scan_locus_sample(
         exon_sum / exon_n as f64
     };
 
-    let (valley_possible, valley_mean) = match gap {
+    // Prefix sums for O(1) valley & gap window means.
+    let mut pref = vec![0u64; len + 1];
+    for (i, &d) in depth.iter().enumerate() {
+        pref[i + 1] = pref[i] + d as u64;
+    }
+
+    let (valley_possible, valley_mean) = match scanned_gap {
         None => (None, None),
-        Some((g0, g1)) if g1 < g0 || (g1 - g0 + 1) < valley_bp => (Some(false), None),
+        Some((g0, g1)) if valley_bp == 0 || g1 < g0 || (g1 - g0 + 1) < valley_bp => {
+            (Some(false), None)
+        }
         Some((g0, g1)) => {
             let mut best = f64::MAX;
             let mut start = g0;
-            while start + valley_bp - 1 <= g1 {
+            while start.saturating_add(valley_bp - 1) <= g1 {
                 let end = start + valley_bp - 1;
-                let mut s = 0f64;
-                let mut n = 0usize;
-                for p in start..=end {
-                    if p < fetch_start || p > fetch_end {
-                        continue;
-                    }
-                    s += depth[(p - origin) as usize] as f64;
-                    n += 1;
+                let a = start.max(fetch_start);
+                let b = end.min(fetch_end);
+                if a <= b {
+                    let s = (pref[(b - origin + 1) as usize] - pref[(a - origin) as usize]) as f64;
+                    let n = (b - a + 1) as f64;
+                    best = best.min(s / n);
                 }
-                if n > 0 {
-                    best = best.min(s / n as f64);
-                }
-                start += window_bp.max(1);
+                start = start.saturating_add(window_bp.max(1));
             }
             if best == f64::MAX {
                 (Some(false), None)
@@ -345,21 +359,16 @@ pub fn scan_locus_sample(
 
     // Whole-gap mean: a 200 bp empty window next to a transcribed 3′
     // extension is not an intergenic gap.
-    let gap_mean = match gap {
+    let gap_mean = match scanned_gap {
         Some((g0, g1)) if g1 >= g0 => {
-            let mut s = 0f64;
-            let mut n = 0usize;
-            for p in g0..=g1 {
-                if p < fetch_start || p > fetch_end {
-                    continue;
-                }
-                s += depth[(p - origin) as usize] as f64;
-                n += 1;
-            }
-            if n == 0 {
+            let a = g0.max(fetch_start);
+            let b = g1.min(fetch_end);
+            if a > b {
                 None
             } else {
-                Some(s / n as f64)
+                let s = (pref[(b - origin + 1) as usize] - pref[(a - origin) as usize]) as f64;
+                let n = (b - a + 1) as f64;
+                Some(s / n)
             }
         }
         _ => None,

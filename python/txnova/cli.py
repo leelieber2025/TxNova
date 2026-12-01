@@ -86,7 +86,8 @@ def run(
     cand = cfg.output_dir / "candidates" / "candidates.tsv"
     n = 0
     if cand.is_file():
-        n = max(0, sum(1 for _ in cand.open()) - 1)
+        with cand.open(encoding="utf-8", errors="replace") as fh:
+            n = max(0, sum(1 for _ in fh) - 1)
     typer.echo(f"run complete: {n} candidates under {cfg.output_dir}")
 
 

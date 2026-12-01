@@ -97,7 +97,8 @@ fn translate(nt: &[u8]) -> String {
 }
 
 fn longest_orf(seq: &[u8], min_aa: usize) -> Option<OrfHit> {
-    let mut best: Option<Vec<u8>> = None;
+    let mut best_range: Option<(usize, usize)> = None;
+    let mut best_len: usize = 0;
     let mut complete = false;
     for frame in 0..3 {
         let mut i = frame;
@@ -108,31 +109,35 @@ fn longest_orf(seq: &[u8], min_aa: usize) -> Option<OrfHit> {
                 while j + 3 <= seq.len() {
                     if STOPS.contains(&&seq[j..j + 3]) {
                         found_stop = true;
-                        let orf = seq[i..j].to_vec();
-                        if orf.len() / 3 >= min_aa
-                            && best.as_ref().map(|b| orf.len() > b.len()).unwrap_or(true)
-                        {
-                            best = Some(orf);
+                        let len = j - i;
+                        if len / 3 >= min_aa && len > best_len {
+                            best_range = Some((i, j));
+                            best_len = len;
                             complete = true;
                         }
                         break;
                     }
                     j += 3;
                 }
-                if !found_stop {
-                    let orf = seq[i..seq.len() - (seq.len() - i) % 3].to_vec();
-                    if orf.len() / 3 >= min_aa
-                        && best.as_ref().map(|b| orf.len() > b.len()).unwrap_or(true)
-                    {
-                        best = Some(orf);
+                if found_stop {
+                    i = j + 3;
+                    continue;
+                } else {
+                    let end = seq.len() - (seq.len() - i) % 3;
+                    let len = end - i;
+                    if len / 3 >= min_aa && len > best_len {
+                        best_range = Some((i, end));
+                        best_len = len;
                         complete = false;
                     }
+                    break;
                 }
             }
             i += 3;
         }
     }
-    best.map(|nt| {
+    best_range.map(|(s, e)| {
+        let nt = seq[s..e].to_vec();
         let aa = translate(&nt);
         OrfHit { aa, nt, complete }
     })
@@ -174,10 +179,10 @@ pub fn scan_orfs(
     }
     let mut rows = Vec::new();
     let pep_path = Path::new(peptides_fa);
-    if let Some(p) = pep_path.parent() {
+    if let Some(p) = pep_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(p)?;
     }
-    let mut pep = File::create(pep_path)?;
+    let mut pep = std::io::BufWriter::new(File::create(pep_path)?);
     let mut n_ok = 0usize;
     for (loc, tid) in reps {
         let Some(t) = by_tid.get(&tid) else { continue };
@@ -200,12 +205,18 @@ pub fn scan_orfs(
         let (n_aa, complete, score, fickett, label) = match &hit {
             Some(h) => {
                 let score = hex.score(&h.nt);
+                let lbl = match score {
+                    Some(_) => {
+                        coding_label(score, cfg.hexamer_coding_min, cfg.hexamer_noncoding_max)
+                    }
+                    None => "ambiguous",
+                };
                 (
                     h.aa.len(),
                     h.complete,
                     score,
                     Some(fickett_score(&h.nt)),
-                    coding_label(score, cfg.hexamer_coding_min, cfg.hexamer_noncoding_max),
+                    lbl,
                 )
             }
             None => (0, false, None, None, "no_orf"),

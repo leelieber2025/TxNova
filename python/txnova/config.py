@@ -76,6 +76,14 @@ class CodingConfig(_Strict):
     fold: bool = True
     orphan: bool = True
 
+    @field_validator("hexamer_noncoding_max")
+    @classmethod
+    def _check_noncoding_max(cls, v: float, info: Any) -> float:
+        cmin = info.data.get("hexamer_coding_min")
+        if cmin is not None and v > cmin:
+            raise ValueError("hexamer_noncoding_max must be <= hexamer_coding_min")
+        return v
+
 
 def normalize_species(value: str) -> str:
     s = (value or "").strip().lower()
@@ -89,7 +97,7 @@ def normalize_species(value: str) -> str:
 
 
 def species_from_assembly(assembly: str) -> str | None:
-    a = (assembly or "").strip()
+    a = (assembly or "").strip().split(".", 1)[0]
     if a in {"GRCh38", "hg38", "GRCh37", "hg19"}:
         return "human"
     if a in {"GRCm39", "mm39", "GRCm38", "mm10"}:
@@ -136,6 +144,7 @@ def default_assembly(species: str) -> str:
 def apply_inferred_species(cfg: TxNovaConfig) -> TxNovaConfig:
     """Explicit mouse/human must match the GTF; auto reads GTF then assembly."""
     gtf_sp = peek_gtf_species(cfg.genome.annotation)
+    explicit_asm = "assembly" in cfg.genome.model_fields_set
     asm_sp = species_from_assembly(cfg.genome.assembly)
     if cfg.species in {"mouse", "human"}:
         if gtf_sp and gtf_sp != cfg.species:
@@ -143,7 +152,11 @@ def apply_inferred_species(cfg: TxNovaConfig) -> TxNovaConfig:
                 f"species: {cfg.species} does not match the annotation GTF ({gtf_sp})"
             )
     else:
-        inferred = gtf_sp or asm_sp
+        # Only trust default GRCm39 assembly when the GTF file does not exist yet
+        # (unit tests with stub paths); an existing uninformative GTF with no
+        # explicit assembly must fail closed instead of silently defaulting to mouse.
+        use_asm = asm_sp if (explicit_asm or not cfg.genome.annotation.is_file()) else None
+        inferred = gtf_sp or use_asm
         if inferred is None:
             raise TxNovaError(
                 "species is auto but could not be inferred from the annotation GTF "
@@ -183,31 +196,35 @@ class TxNovaConfig(_Strict):
         return data
 
 
+def _resolve_path(p: Path, base: Path) -> Path:
+    p = p.expanduser()
+    return p if p.is_absolute() else (base / p).resolve()
+
+
 def load_config(path: Path) -> TxNovaConfig:
-    path = path.resolve()
+    path = path.expanduser().resolve()
     if not path.is_file():
         raise TxNovaError(f"config not found: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as e:
+        raise TxNovaError(f"invalid YAML in config {path}: {e}") from e
     if not isinstance(raw, dict):
         raise TxNovaError(f"config {path} must be a YAML mapping")
     try:
         cfg = TxNovaConfig.model_validate(raw)
     except Exception as e:
         raise TxNovaError(f"invalid config {path}: {e}") from e
-    if not cfg.samples.is_absolute():
-        cfg.samples = (path.parent / cfg.samples).resolve()
-    if not cfg.genome.fasta.is_absolute():
-        cfg.genome.fasta = (path.parent / cfg.genome.fasta).resolve()
-    if not cfg.genome.annotation.is_absolute():
-        cfg.genome.annotation = (path.parent / cfg.genome.annotation).resolve()
-    if cfg.genome.naming_annotation is not None and not cfg.genome.naming_annotation.is_absolute():
-        cfg.genome.naming_annotation = (path.parent / cfg.genome.naming_annotation).resolve()
-    if not cfg.output_dir.is_absolute():
-        cfg.output_dir = (path.parent / cfg.output_dir).resolve()
-    if cfg.coding.hexamer_table is not None and not cfg.coding.hexamer_table.is_absolute():
-        cfg.coding.hexamer_table = (path.parent / cfg.coding.hexamer_table).resolve()
-    if cfg.genome.rmsk_bed is not None and not cfg.genome.rmsk_bed.is_absolute():
-        cfg.genome.rmsk_bed = (path.parent / cfg.genome.rmsk_bed).resolve()
+    cfg.samples = _resolve_path(cfg.samples, path.parent)
+    cfg.genome.fasta = _resolve_path(cfg.genome.fasta, path.parent)
+    cfg.genome.annotation = _resolve_path(cfg.genome.annotation, path.parent)
+    if cfg.genome.naming_annotation is not None:
+        cfg.genome.naming_annotation = _resolve_path(cfg.genome.naming_annotation, path.parent)
+    cfg.output_dir = _resolve_path(cfg.output_dir, path.parent)
+    if cfg.coding.hexamer_table is not None:
+        cfg.coding.hexamer_table = _resolve_path(cfg.coding.hexamer_table, path.parent)
+    if cfg.genome.rmsk_bed is not None:
+        cfg.genome.rmsk_bed = _resolve_path(cfg.genome.rmsk_bed, path.parent)
     if cfg.genome.rmsk_bed is not None and not cfg.genome.rmsk_bed.is_file():
         raise TxNovaError(f"genome.rmsk_bed not found: {cfg.genome.rmsk_bed}")
     return apply_inferred_species(cfg)

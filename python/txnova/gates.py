@@ -384,7 +384,15 @@ def apply_gates(
         raise TxNovaError(f"missing {reps_tsv}")
     reps = pd.read_csv(reps_tsv, sep="\t")
     cls = pd.read_csv(class_tsv, sep="\t")
-    feat = pd.read_csv(structure_tsv, sep="\t") if structure_tsv.is_file() else pd.DataFrame()
+    feat = (
+        pd.read_csv(
+            structure_tsv,
+            sep="\t",
+            dtype={"junction_support": str, "donors": str, "acceptors": str},
+        )
+        if structure_tsv.is_file()
+        else pd.DataFrame()
+    )
     if not feat.empty:
         validate_structure_features(feat, structure_tsv)
     tpm = pd.read_csv(locus_tpm, sep="\t") if locus_tpm.is_file() else pd.DataFrame()
@@ -469,7 +477,11 @@ def apply_gates(
         dist = None
         if head is not None:
             has_nearest = str(head.get("has_nearest", "")).lower() == "true"
-            col = "nearest_any_distance_bp" if uns else "nearest_distance_bp"
+            col = (
+                "nearest_any_distance_bp"
+                if (uns or str(t["strand"]) == ".")
+                else "nearest_distance_bp"
+            )
             raw = head.get(col, "")
             if raw != "" and pd.notna(raw):
                 dist = float(raw)
@@ -517,6 +529,8 @@ def apply_gates(
                         lm = float(row["locus_mean_depth"])
                         gm = float(row["gap_mean_depth"])
                     except (TypeError, ValueError):
+                        continue
+                    if pd.isna(vm) or pd.isna(lm) or pd.isna(gm):
                         continue
                     detecting_valleys.append(vm)
                     detecting_gaps.append(gm)

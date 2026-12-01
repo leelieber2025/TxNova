@@ -1,7 +1,7 @@
 use crate::error::{CoreError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -34,17 +34,10 @@ impl Transcript {
     }
 
     pub fn spliced_len(&self) -> u64 {
-        self.exons.iter().map(|e| e.end - e.start + 1).sum()
-    }
-
-    pub fn union_len(transcripts: &[&Transcript]) -> u64 {
-        if transcripts.is_empty() {
+        if self.exons.is_empty() {
             return 0;
         }
-        let mut ivs: Vec<(u64, u64)> = transcripts
-            .iter()
-            .flat_map(|t| t.exons.iter().map(|e| (e.start, e.end)))
-            .collect();
+        let mut ivs: Vec<(u64, u64)> = self.exons.iter().map(|e| (e.start, e.end)).collect();
         ivs.sort_unstable();
         let mut tot = 0u64;
         let mut cs = ivs[0].0;
@@ -59,6 +52,39 @@ impl Transcript {
             }
         }
         tot + (ce - cs + 1)
+    }
+
+    pub fn union_len(transcripts: &[&Transcript]) -> u64 {
+        if transcripts.is_empty() {
+            return 0;
+        }
+        let mut by_chrom: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+        for t in transcripts {
+            let slot = by_chrom.entry(t.chrom.as_str()).or_default();
+            for e in &t.exons {
+                slot.push((e.start, e.end));
+            }
+        }
+        let mut tot = 0u64;
+        for mut ivs in by_chrom.into_values() {
+            if ivs.is_empty() {
+                continue;
+            }
+            ivs.sort_unstable();
+            let mut cs = ivs[0].0;
+            let mut ce = ivs[0].1;
+            for &(s, e) in &ivs[1..] {
+                if s <= ce + 1 {
+                    ce = ce.max(e);
+                } else {
+                    tot += ce - cs + 1;
+                    cs = s;
+                    ce = e;
+                }
+            }
+            tot += ce - cs + 1;
+        }
+        tot
     }
 }
 
@@ -94,7 +120,7 @@ pub struct ParsedGtf {
 pub fn parse_gtf(gtf: &Path) -> Result<ParsedGtf> {
     let file = File::open(gtf)
         .map_err(|e| CoreError::fail(format!("cannot open GTF {}: {e}", gtf.display())))?;
-    let mut tx_map: BTreeMap<String, Transcript> = BTreeMap::new();
+    let mut tx_map: BTreeMap<(String, String), Transcript> = BTreeMap::new();
     let mut gene_feat: BTreeMap<(String, String), GeneBody> = BTreeMap::new();
     let mut exon_span: BTreeMap<(String, String), (char, String, u64, u64)> = BTreeMap::new();
     let mut seqnames = BTreeSet::new();
@@ -125,6 +151,13 @@ pub fn parse_gtf(gtf: &Path) -> Result<ParsedGtf> {
         let end: u64 = cols[4].parse().map_err(|_| {
             CoreError::fail(format!("{} line {}: bad GTF end", gtf.display(), i + 1))
         })?;
+        if start == 0 {
+            return Err(CoreError::fail(format!(
+                "{} line {}: GTF start must be >= 1 (got 0)",
+                gtf.display(),
+                i + 1
+            )));
+        }
         if start > end {
             return Err(CoreError::fail(format!(
                 "{} line {}: start {start} > end {end}",
@@ -161,14 +194,16 @@ pub fn parse_gtf(gtf: &Path) -> Result<ParsedGtf> {
             }
             "transcript" => {
                 if let Some(tid) = transcript_id {
-                    tx_map.entry(tid.clone()).or_insert(Transcript {
-                        chrom: chrom.to_string(),
-                        strand,
-                        gene_id: gene_id.clone(),
-                        transcript_id: tid,
-                        gene_name,
-                        exons: Vec::new(),
-                    });
+                    tx_map
+                        .entry((chrom.to_string(), tid.clone()))
+                        .or_insert(Transcript {
+                            chrom: chrom.to_string(),
+                            strand,
+                            gene_id: gene_id.clone(),
+                            transcript_id: tid,
+                            gene_name,
+                            exons: Vec::new(),
+                        });
                 }
             }
             "exon" => {
@@ -176,14 +211,16 @@ pub fn parse_gtf(gtf: &Path) -> Result<ParsedGtf> {
                     Some(t) if !t.is_empty() => t,
                     _ => format!("{gene_id}.exon"),
                 };
-                let e = tx_map.entry(tid.clone()).or_insert(Transcript {
-                    chrom: chrom.to_string(),
-                    strand,
-                    gene_id: gene_id.clone(),
-                    transcript_id: tid.clone(),
-                    gene_name: gene_name.clone(),
-                    exons: Vec::new(),
-                });
+                let e = tx_map
+                    .entry((chrom.to_string(), tid.clone()))
+                    .or_insert(Transcript {
+                        chrom: chrom.to_string(),
+                        strand,
+                        gene_id: gene_id.clone(),
+                        transcript_id: tid.clone(),
+                        gene_name: gene_name.clone(),
+                        exons: Vec::new(),
+                    });
                 e.exons.push(Exon { start, end });
                 let span = exon_span
                     .entry((chrom.to_string(), gene_id.clone()))
@@ -251,15 +288,17 @@ fn attr(attrs: &str, key: &str) -> Option<String> {
 }
 
 pub fn write_tsv(path: &Path, header: &[&str], rows: &[Vec<String>]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let mut f = File::create(path)
+    let file = File::create(path)
         .map_err(|e| CoreError::fail(format!("cannot write {}: {e}", path.display())))?;
+    let mut f = BufWriter::new(file);
     writeln!(f, "{}", header.join("\t"))?;
     for row in rows {
         writeln!(f, "{}", row.join("\t"))?;
     }
+    f.flush()?;
     Ok(())
 }
 

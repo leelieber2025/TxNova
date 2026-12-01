@@ -9,6 +9,7 @@ genome:
   annotation_version: M39
   assembly: GRCm39
   naming_annotation: null
+  rmsk_bed: null
 
 samples: samples.tsv
 

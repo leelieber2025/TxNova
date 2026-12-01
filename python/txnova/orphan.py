@@ -115,8 +115,16 @@ def _num(value: Any) -> float | None:
         return None
 
 
-def summarize_wig(items: Iterable[dict]) -> dict[str, Any]:
-    vals: list[float] = []
+def summarize_wig(
+    items: Iterable[dict],
+    *,
+    clip_start: int | None = None,
+    clip_end: int | None = None,
+) -> dict[str, Any]:
+    total_n = 0
+    total_sum = 0.0
+    pos_n = 0
+    max_val: float | None = None
     for it in items:
         try:
             start = int(it["start"])
@@ -124,19 +132,42 @@ def summarize_wig(items: Iterable[dict]) -> dict[str, Any]:
             value = float(it["value"])
         except (KeyError, TypeError, ValueError):
             continue
-        n = max(0, end - start)
-        if n <= 1:
-            vals.append(value)
-        else:
-            vals.extend([value] * n)
-    if not vals:
+        if clip_start is not None:
+            start = max(start, clip_start)
+        if clip_end is not None:
+            end = min(end, clip_end)
+        n = end - start
+        if n <= 0:
+            continue
+        total_n += n
+        total_sum += value * n
+        if value > 0:
+            pos_n += n
+        if max_val is None or value > max_val:
+            max_val = value
+    if total_n == 0:
         return {"n": 0, "mean": None, "max": None, "frac_pos": None}
     return {
-        "n": len(vals),
-        "mean": sum(vals) / len(vals),
-        "max": max(vals),
-        "frac_pos": sum(1 for v in vals if v > 0) / len(vals),
+        "n": total_n,
+        "mean": total_sum / total_n,
+        "max": max_val,
+        "frac_pos": pos_n / total_n,
     }
+
+
+def _ucsc_chrom(chrom: str) -> str:
+    c = str(chrom).strip()
+    if not c:
+        return c
+    if c.lower().startswith("chr"):
+        if c[3:].upper() == "MT":
+            return "chrM"
+        return c
+    if c.upper() in {"M", "MT"}:
+        return "chrM"
+    if c.isdigit() or c.upper() in {"X", "Y"}:
+        return f"chr{c.upper()}"
+    return c
 
 
 def _http_json(url: str, *, data: bytes | None = None, timeout: int = 60) -> dict:
@@ -149,17 +180,32 @@ def _http_json(url: str, *, data: bytes | None = None, timeout: int = 60) -> dic
 
 
 def fetch_track(genome: str, track: str, chrom: str, start_0: int, end_0: int) -> list[dict]:
+    uchrom = _ucsc_chrom(chrom)
     url = (
-        f"{UCSC_TRACK}?genome={genome};track={track};chrom={chrom}"
+        f"{UCSC_TRACK}?genome={genome};track={track};chrom={uchrom}"
         f";start={start_0};end={end_0};maxItemsOutput=1000000"
     )
     payload = _http_json(url, timeout=90)
     raw = payload.get(track)
     if isinstance(raw, dict):
-        raw = raw.get(chrom) or next(iter(raw.values()), [])
+        raw = raw.get(uchrom) or raw.get(chrom) or next(iter(raw.values()), [])
     if not isinstance(raw, list):
-        raise RuntimeError(f"UCSC {track} empty for {chrom}:{start_0}-{end_0}")
+        raise RuntimeError(f"UCSC {track} empty for {uchrom}:{start_0}-{end_0}")
     return raw
+
+
+def _clip_wig_items(items: Iterable[dict], start_0: int, end_0: int) -> list[dict]:
+    clipped: list[dict] = []
+    for it in items:
+        try:
+            s = max(int(it["start"]), start_0)
+            e = min(int(it["end"]), end_0)
+            val = float(it["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if e > s:
+            clipped.append({"start": s, "end": e, "value": val})
+    return clipped
 
 
 def score_conservation(
@@ -179,7 +225,7 @@ def score_conservation(
         "error": "",
     }
     tracks = TRACKS.get(genome or "")
-    if not tracks:
+    if not tracks or genome is None:
         empty["error"] = f"no UCSC conservation track for {genome or 'unknown'}"
         return empty
     if not exons:
@@ -191,7 +237,8 @@ def score_conservation(
     for start, end in exons:
         start_0, end_0 = start - 1, end
         try:
-            phy_items.extend(fetch(genome, tracks["phylop"], chrom, start_0, end_0))
+            raw_phy = fetch(genome, tracks["phylop"], chrom, start_0, end_0)
+            phy_items.extend(_clip_wig_items(raw_phy, start_0, end_0))
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -202,7 +249,8 @@ def score_conservation(
         ) as e:
             errors.append(f"phyloP {chrom}:{start}-{end}: {e}")
         try:
-            ph_items.extend(fetch(genome, tracks["phastcons"], chrom, start_0, end_0))
+            raw_ph = fetch(genome, tracks["phastcons"], chrom, start_0, end_0)
+            ph_items.extend(_clip_wig_items(raw_ph, start_0, end_0))
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -235,7 +283,8 @@ def parse_hmmscan_hits(payload: dict) -> list[dict]:
         ev = _num(h.get("evalue") if h.get("evalue") is not None else h.get("E"))
         if ev is None or ev > MAX_EVALUE:
             continue
-        meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+        raw_meta = h.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         acc = str(meta.get("accession") or h.get("acc") or h.get("accession") or "")
         m = _PFAM_VER.match(acc)
         if m:
@@ -309,7 +358,14 @@ def annotate_orphans(
     scan: ScanFn | None = None,
     only: Iterable[str] | None = None,
 ) -> pd.DataFrame:
-    frames = [pd.read_csv(p, sep="\t") for p in tables if p.is_file()]
+    frames: list[pd.DataFrame] = []
+    for p in tables:
+        if not p.is_file() or p.stat().st_size == 0:
+            continue
+        try:
+            frames.append(pd.read_csv(p, sep="\t"))
+        except pd.errors.EmptyDataError:
+            continue
     src = collect_orphan_rows(frames)
     if only is not None and not src.empty and "locus_id" in src.columns:
         wanted = {str(x) for x in only}

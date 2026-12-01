@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from txnova.config import TxNovaConfig
 from txnova.errors import TxNovaError
 from txnova.logging import get_logger
-from txnova.samples import SampleRow
+from txnova.samples import SampleRow, can_run_de
 
 log = get_logger("txnova.stats")
 
@@ -27,9 +29,9 @@ def run_deseq(
         ) from e
 
     counts = pd.read_csv(locus_counts, sep="\t").set_index("locus_id")
+    if not can_run_de(rows):
+        raise TxNovaError("DESeq requires at least 2 control and 2 treat samples")
     labeled = [r for r in rows if r.group in {"control", "treat"}]
-    if not labeled:
-        raise TxNovaError("DESeq requires labeled control and treat samples")
     sample_ids = [r.sample_id for r in labeled]
     missing = [s for s in sample_ids if s not in counts.columns]
     if missing:
@@ -59,11 +61,12 @@ def run_deseq(
         {"condition": [r.group for r in labeled]},
         index=sample_ids,
     )
+    n_cpus = cfg.threads if cfg.threads > 0 else (os.cpu_count() or 1)
     dds = DeseqDataSet(
         counts=counts_t,
         metadata=meta,
         design="~condition",
-        n_cpus=cfg.threads or None,
+        n_cpus=n_cpus,
         quiet=True,
     )
     dds.deseq2()
@@ -71,7 +74,7 @@ def run_deseq(
         dds,
         contrast=["condition", "treat", "control"],
         alpha=cfg.de.padj,
-        n_cpus=cfg.threads or None,
+        n_cpus=n_cpus,
         quiet=True,
     )
     stat.summary()
@@ -114,7 +117,7 @@ def de_status_series(res: pd.DataFrame, cfg: TxNovaConfig) -> pd.Series:
     padj = pd.to_numeric(res["padj"], errors="coerce")
     lfc = pd.to_numeric(res["log2FoldChange"], errors="coerce")
     pvalue = pd.to_numeric(res["pvalue"], errors="coerce")
-    up = lfc.notna() & (lfc >= cfg.de.min_log2fc)
+    up = lfc.notna() & np.isfinite(lfc) & (lfc >= cfg.de.min_log2fc)
     wald = padj.notna() & (padj < cfg.de.padj) & up
     low_count = padj.isna() & pvalue.notna() & up
     status = pd.Series("", index=res.index, dtype=object)

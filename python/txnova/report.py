@@ -66,12 +66,12 @@ def _funnel(out: Path) -> list[dict[str, Any]]:
     loc = out / "classify" / "locus.class.tsv"
     cand = out / "candidates" / "candidates.tsv"
     if cls.is_file():
-        df = pd.read_csv(cls, sep="\t")
+        df = _read_tsv(cls)
         rows.append({"label": "merged transcripts", "n": len(df)})
         if "class" in df.columns:
             rows.append({"label": "class u transcripts", "n": int((df["class"] == "u").sum())})
     if loc.is_file():
-        df = pd.read_csv(loc, sep="\t")
+        df = _read_tsv(loc)
         rows.append({"label": "merged loci", "n": len(df)})
         if "all_u" in df.columns:
             rows.append(
@@ -84,7 +84,7 @@ def _funnel(out: Path) -> list[dict[str, Any]]:
             rows.append({"label": "all-u loci", "n": int((df["locus_class"] == "u").sum())})
     struct = out / "structure" / "structure.features.tsv"
     if struct.is_file():
-        sdf = pd.read_csv(struct, sep="\t")
+        sdf = _read_tsv(struct)
         if not sdf.empty and "structure_error" in sdf.columns and "locus_id" in sdf.columns:
             n_err = int(
                 sdf.loc[sdf["structure_error"].map(is_structure_error), "locus_id"].nunique()
@@ -116,7 +116,7 @@ def _funnel(out: Path) -> list[dict[str, Any]]:
         rows.append({"label": "orphan (no gene name)", "n": _tsv_nrows(orphan)})
     leak = out / "candidates" / "leak.tsv"
     if leak.is_file():
-        ldf = pd.read_csv(leak, sep="\t")
+        ldf = _read_tsv(leak)
         if ldf.empty or "status" not in ldf.columns:
             rows.append({"label": "leak (cohort-recurrent splice, not a candidate)", "n": 0})
         else:
@@ -158,7 +158,8 @@ def _funnel(out: Path) -> list[dict[str, Any]]:
 
 
 def _tsv_nrows(path: Path) -> int:
-    return max(0, sum(1 for _ in path.open()) - 1)
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        return max(0, sum(1 for _ in fh) - 1)
 
 
 LEAK_COLS = [
@@ -185,9 +186,7 @@ LEAK_COLS = [
 
 
 def _leak_records(path: Path) -> tuple[list[str], list[dict[str, str]], int]:
-    if not path.is_file():
-        return [], [], 0
-    df = pd.read_csv(path, sep="\t")
+    df = _read_tsv(path)
     if df.empty:
         return [], [], 0
     n = len(df)
@@ -290,9 +289,7 @@ ORPHAN_COLS = [
 
 
 def _orphan_records(path: Path) -> tuple[list[str], list[dict[str, str]]]:
-    if not path.is_file():
-        return [], []
-    df = pd.read_csv(path, sep="\t")
+    df = _read_tsv(path)
     if df.empty:
         return [], []
     cols = [c for c in ORPHAN_COLS if c in df.columns]
@@ -306,9 +303,7 @@ def _candidate_records(
     limit: int | None = None,
     sort_col: str | None = None,
 ) -> tuple[list[str], list[dict[str, str]], int]:
-    if not path.is_file():
-        return [], [], 0
-    df = pd.read_csv(path, sep="\t")
+    df = _read_tsv(path)
     if df.empty:
         return [], [], 0
     n = len(df)
@@ -462,9 +457,7 @@ def render_report(
         ]
         fn = cfg.output_dir / "fold" / "function.tsv"
         if fn.is_file():
-            import pandas as pd
-
-            fdf = pd.read_csv(fn, sep="\t")
+            fdf = _read_tsv(fn)
             if not fdf.empty:
                 lines += [
                     "Function from UniProt (if named) and Foldseek fold matches "

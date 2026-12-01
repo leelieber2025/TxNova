@@ -117,6 +117,7 @@ fn aux_strand(rec: &Record) -> Option<char> {
     for tag in [b"XS".as_slice(), b"ts".as_slice()] {
         let Ok(a) = rec.aux(tag) else { continue };
         let c = match a {
+            Aux::Char(v) => v as char,
             Aux::I8(v) => v as u8 as char,
             Aux::U8(v) => v as char,
             Aux::String(s) => {
@@ -135,12 +136,22 @@ fn aux_strand(rec: &Record) -> Option<char> {
     None
 }
 
-fn motif_call(fa: Option<&FastaIndex>, chrom: &str, start: u64, end: u64) -> (bool, bool) {
+fn motif_call(
+    fa: Option<&FastaIndex>,
+    chrom: &str,
+    start: u64,
+    end: u64,
+    cache: &mut HashMap<(String, u64, u64), (bool, bool)>,
+) -> (bool, bool) {
     let Some(fa) = fa else {
         return (false, false);
     };
-    if end < start + 3 {
+    if end.saturating_sub(start) < 3 {
         return (false, false);
+    }
+    let key = (chrom.to_string(), start, end);
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
     }
     let plus = match (
         fa.dinuc_tx(chrom, start, true),
@@ -156,6 +167,7 @@ fn motif_call(fa: Option<&FastaIndex>, chrom: &str, start: u64, end: u64) -> (bo
         (Ok(d), Ok(a)) => crate::splice::is_canonical(&d, &a),
         _ => false,
     };
+    cache.insert(key, (plus, minus));
     (plus, minus)
 }
 
@@ -166,11 +178,12 @@ fn junction_strand(
     chrom: &str,
     start: u64,
     end: u64,
+    cache: &mut HashMap<(String, u64, u64), (bool, bool)>,
 ) -> char {
     if let Some(s) = inferred_strand(rec, strandedness) {
         return s;
     }
-    let (plus, minus) = motif_call(fa, chrom, start, end);
+    let (plus, minus) = motif_call(fa, chrom, start, end, cache);
     match (plus, minus) {
         (true, false) => '+',
         (false, true) => '-',
@@ -184,6 +197,7 @@ fn add_introns(
     names: &HashMap<i32, String>,
     strandedness: &str,
     fa: Option<&FastaIndex>,
+    cache: &mut HashMap<(String, u64, u64), (bool, bool)>,
     counts: &mut HashMap<JuncKey, u64>,
 ) {
     let Some(chrom) = names.get(&rec.tid()) else {
@@ -195,7 +209,7 @@ fn add_introns(
         if !seen.insert((s, e)) {
             continue;
         }
-        let strand = junction_strand(rec, strandedness, fa, &chrom, s, e);
+        let strand = junction_strand(rec, strandedness, fa, &chrom, s, e, cache);
         *counts
             .entry(JuncKey {
                 chrom: chrom.clone(),
@@ -217,6 +231,7 @@ fn census_one_sample(
     let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
     let mut pending: HashMap<Vec<u8>, Record> = HashMap::new();
     let mut counts: HashMap<JuncKey, u64> = HashMap::new();
+    let mut motif_cache: HashMap<(String, u64, u64), (bool, bool)> = HashMap::new();
     let mut last_tid = i32::MIN;
     let mut n_pending_drop = 0u64;
 
@@ -236,19 +251,37 @@ fn census_one_sample(
             let qn = rec.qname().to_vec();
             if let Some(mate) = pending.remove(&qn) {
                 let mut frag: HashMap<JuncKey, u64> = HashMap::new();
-                add_introns(&rec, &names, &cfg.strandedness, fa, &mut frag);
-                add_introns(&mate, &names, &cfg.strandedness, fa, &mut frag);
+                add_introns(
+                    &rec,
+                    &names,
+                    &cfg.strandedness,
+                    fa,
+                    &mut motif_cache,
+                    &mut frag,
+                );
+                add_introns(
+                    &mate,
+                    &names,
+                    &cfg.strandedness,
+                    fa,
+                    &mut motif_cache,
+                    &mut frag,
+                );
                 for k in frag.into_keys() {
                     *counts.entry(k).or_insert(0) += 1;
                 }
-            } else if rec.tid() == rec.mtid() && rec.mpos() < rec.pos() {
+            } else if !mate_still_ahead(&rec, rec.tid(), rec.pos()) {
             } else {
                 if rec.tid() != last_tid {
+                    let before = pending.len();
                     pending.retain(|_, stored| stored.mtid() >= rec.tid());
+                    n_pending_drop += (before - pending.len()) as u64;
                     last_tid = rec.tid();
                 }
                 if pending.len() >= MAX_PENDING {
+                    let before = pending.len();
                     pending.retain(|_, stored| mate_still_ahead(stored, rec.tid(), rec.pos()));
+                    n_pending_drop += (before - pending.len()) as u64;
                     if pending.len() >= MAX_PENDING {
                         let drop_n = (pending.len() / 2).max(1);
                         let mut ranked: Vec<(i32, i64, Vec<u8>)> = pending
@@ -265,7 +298,14 @@ fn census_one_sample(
                 pending.insert(qn, rec);
             }
         } else {
-            add_introns(&rec, &names, &cfg.strandedness, fa, &mut counts);
+            add_introns(
+                &rec,
+                &names,
+                &cfg.strandedness,
+                fa,
+                &mut motif_cache,
+                &mut counts,
+            );
         }
     }
     n_pending_drop += pending.len() as u64;
@@ -288,18 +328,18 @@ fn nearest_gene(
     start: u64,
     end: u64,
     strand: char,
-    genes: &[GeneBody],
+    genes: &[&GeneBody],
     unstranded: bool,
 ) -> (bool, String, String, String, String) {
     // overlaps_gene = either strand (class u). nearest_* stays same-strand
     // (or any strand if the library is unstranded) for the 5 kb distance gate.
     let mut any_overlap = false;
     let mut best: Option<(&GeneBody, u64)> = None;
-    for g in genes {
+    for &g in genes {
         if g.chrom != chrom {
             continue;
         }
-        let same = unstranded || strand == '.' || g.strand == strand;
+        let same = unstranded || strand == '.' || g.strand == '.' || g.strand == strand;
         if overlaps(start, end, g.start, g.end) {
             any_overlap = true;
             if same {
@@ -341,6 +381,29 @@ fn nearest_gene(
     }
 }
 
+const LEAK_BASE_HEADER: &[&str] = &[
+    "chrom",
+    "start",
+    "end",
+    "strand",
+    "intron_len",
+    "status",
+    "locus_id",
+    "class_code",
+    "overlaps_gene",
+    "nearest_gene_id",
+    "nearest_gene_name",
+    "nearest_distance_bp",
+    "nearest_strand",
+    "control_max",
+    "support_sum",
+    "n_detected",
+    "treat_sum",
+    "treat_n_detected",
+    "control_n_detected",
+    "cohort",
+];
+
 pub fn leak_scan(
     merged_gtf: &str,
     samples_json: &str,
@@ -350,11 +413,15 @@ pub fn leak_scan(
     let cfg: LeakCfg = serde_json::from_str(cfg_json)?;
     let samples: SamplesJson = serde_json::from_str(samples_json)?;
     if samples.samples.is_empty() {
-        write_tsv(Path::new(out_tsv), &["chrom"], &[])?;
+        write_tsv(Path::new(out_tsv), LEAK_BASE_HEADER, &[])?;
         return Ok((0, 0));
     }
     let merged = parse_gtf(Path::new(merged_gtf))?;
     let intron_ix = merged_introns(&merged.transcripts);
+    let mut genes_by_chrom: HashMap<&str, Vec<&GeneBody>> = HashMap::new();
+    for g in &merged.genes {
+        genes_by_chrom.entry(g.chrom.as_str()).or_default().push(g);
+    }
     let unstranded = cfg.strandedness == "unstranded";
     let fa = if cfg.fasta.is_empty() {
         None
@@ -419,6 +486,7 @@ pub fn leak_scan(
             "shared"
         };
         let known = intron_ix.contains(&(key.chrom.clone(), key.start, key.end, key.strand))
+            || intron_ix.contains(&(key.chrom.clone(), key.start, key.end, '.'))
             || ((unstranded || key.strand == '.')
                 && ['+', '-'].iter().any(|&st| {
                     intron_ix.contains(&(key.chrom.clone(), key.start, key.end, st))
@@ -430,12 +498,16 @@ pub fn leak_scan(
         let status = "unassembled";
         let locus = String::new();
         let class = String::new();
+        let chrom_genes = genes_by_chrom
+            .get(key.chrom.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let (ov, gid, gname, dist, gstrand) = nearest_gene(
             &key.chrom,
             key.start,
             key.end,
             key.strand,
-            &merged.genes,
+            chrom_genes,
             unstranded,
         );
         let mut row = vec![
@@ -517,7 +589,8 @@ mod tests {
             gb("chr1", '+', 100, 500, "Col"),
             gb("chr1", '-', 10_000, 11_000, "Far"),
         ];
-        let (ov, _id, name, dist, gstrand) = nearest_gene("chr1", 200, 300, '-', &genes, false);
+        let refs: Vec<&GeneBody> = genes.iter().collect();
+        let (ov, _id, name, dist, gstrand) = nearest_gene("chr1", 200, 300, '-', &refs, false);
         assert!(ov, "opposite-strand gene body is an overlap");
         assert_eq!(name, "Far");
         assert_eq!(gstrand, "-");
@@ -527,9 +600,21 @@ mod tests {
     #[test]
     fn same_strand_overlap_still_zero_distance() {
         let genes = [gb("chr1", '-', 100, 500, "Hit")];
-        let (ov, _id, name, dist, _) = nearest_gene("chr1", 200, 300, '-', &genes, false);
+        let refs: Vec<&GeneBody> = genes.iter().collect();
+        let (ov, _id, name, dist, _) = nearest_gene("chr1", 200, 300, '-', &refs, false);
         assert!(ov);
         assert_eq!(name, "Hit");
         assert_eq!(dist, "0");
+    }
+
+    #[test]
+    fn aux_strand_reads_sam_char_tag() {
+        use rust_htslib::bam::record::Aux;
+        let mut rec = Record::new();
+        rec.push_aux(b"XS", Aux::Char(b'-')).unwrap();
+        assert_eq!(aux_strand(&rec), Some('-'));
+        let mut rec2 = Record::new();
+        rec2.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+        assert_eq!(aux_strand(&rec2), Some('+'));
     }
 }

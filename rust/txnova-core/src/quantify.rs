@@ -56,6 +56,7 @@ fn d_auto() -> String {
 
 #[derive(Clone)]
 struct ExonHit {
+    chrom: String,
     transcript_id: String,
     gene_id: String,
     strand: char,
@@ -71,7 +72,7 @@ fn compatible_hits(
     idx: &HashMap<i32, &IvIndex<ExonHit>>,
     tid: i32,
     strandedness: &str,
-) -> HashSet<(String, String)> {
+) -> HashSet<(String, String, String)> {
     let Some(ix) = idx.get(&tid) else {
         return HashSet::new();
     };
@@ -84,17 +85,23 @@ fn compatible_hits(
                 Some(st) => st == hit.data.strand || hit.data.strand == '.',
             };
             if ok {
-                out.insert((hit.data.gene_id.clone(), hit.data.transcript_id.clone()));
+                out.insert((
+                    hit.data.chrom.clone(),
+                    hit.data.gene_id.clone(),
+                    hit.data.transcript_id.clone(),
+                ));
             }
         }
     }
     out
 }
 
-fn gene_introns(transcripts: &[Transcript]) -> HashMap<String, HashSet<(u64, u64)>> {
-    let mut out: HashMap<String, HashSet<(u64, u64)>> = HashMap::new();
+fn tx_introns(transcripts: &[Transcript]) -> HashMap<(String, String), HashSet<(u64, u64)>> {
+    let mut out: HashMap<(String, String), HashSet<(u64, u64)>> = HashMap::new();
     for t in transcripts {
-        let slot = out.entry(t.gene_id.clone()).or_default();
+        let slot = out
+            .entry((t.chrom.clone(), t.transcript_id.clone()))
+            .or_default();
         for iv in transcript_introns(t) {
             slot.insert(iv);
         }
@@ -103,26 +110,26 @@ fn gene_introns(transcripts: &[Transcript]) -> HashMap<String, HashSet<(u64, u64
 }
 
 fn count_fragment(
-    hits: &HashSet<(String, String)>,
+    hits: &HashSet<(String, String, String)>,
     ns: &[(u64, u64)],
-    gene_introns: &HashMap<String, HashSet<(u64, u64)>>,
+    tx_introns: &HashMap<(String, String), HashSet<(u64, u64)>>,
     locus_c: &mut HashMap<String, f64>,
     tx_c: &mut HashMap<String, f64>,
 ) {
-    let mut filtered: HashSet<(String, String)> = HashSet::new();
-    for (g, tid) in hits {
-        match gene_introns.get(g) {
+    let mut filtered: HashSet<(&str, &str)> = HashSet::new();
+    for (chrom, g, tid) in hits {
+        match tx_introns.get(&(chrom.clone(), tid.clone())) {
             Some(introns) if !introns.is_empty() => {
                 if ns.iter().any(|j| introns.contains(j)) {
-                    filtered.insert((g.clone(), tid.clone()));
+                    filtered.insert((g.as_str(), tid.as_str()));
                 }
             }
             _ => {
-                filtered.insert((g.clone(), tid.clone()));
+                filtered.insert((g.as_str(), tid.as_str()));
             }
         }
     }
-    let genes: HashSet<&str> = filtered.iter().map(|(g, _)| g.as_str()).collect();
+    let genes: HashSet<&str> = filtered.iter().map(|(g, _)| *g).collect();
     if genes.len() != 1 {
         return;
     }
@@ -130,8 +137,8 @@ fn count_fragment(
     *locus_c.entry(gid.clone()).or_insert(0.0) += 1.0;
     let txs: Vec<&str> = filtered
         .iter()
-        .filter(|(g, _)| g == &gid)
-        .map(|(_, t)| t.as_str())
+        .filter(|(g, _)| *g == gid.as_str())
+        .map(|(_, t)| *t)
         .collect();
     let k = txs.len().max(1) as f64;
     for t in txs {
@@ -155,6 +162,7 @@ fn build_exon_index_by_chrom(transcripts: &[Transcript]) -> HashMap<String, IvIn
                 start: e.start,
                 end: e.end,
                 data: ExonHit {
+                    chrom: t.chrom.clone(),
                     transcript_id: t.transcript_id.clone(),
                     gene_id: t.gene_id.clone(),
                     strand: t.strand,
@@ -193,7 +201,7 @@ fn quantify_one_sample(
     sample: &SampleIn,
     cfg: &QuantCfg,
     by_chrom: &HashMap<String, IvIndex<ExonHit>>,
-    gene_introns_ix: &HashMap<String, HashSet<(u64, u64)>>,
+    tx_introns_ix: &HashMap<(String, String), HashSet<(u64, u64)>>,
 ) -> Result<QuantResult> {
     let mut reader = bam::open_sequential(Path::new(&sample.bam))?;
     let idx = tid_index(reader.header(), by_chrom);
@@ -223,17 +231,21 @@ fn quantify_one_sample(
                 hits.extend(compatible_hits(&mate, &idx, mate.tid(), &cfg.strandedness));
                 let mut ns = cigar_introns(&rec);
                 ns.extend(cigar_introns(&mate));
-                count_fragment(&hits, &ns, gene_introns_ix, &mut locus_c, &mut tx_c);
-            } else if rec.tid() == rec.mtid() && rec.mpos() < rec.pos() {
+                count_fragment(&hits, &ns, tx_introns_ix, &mut locus_c, &mut tx_c);
+            } else if !mate_still_ahead(&rec, rec.tid(), rec.pos()) {
                 // Mate is already behind the cursor and was never stored
                 // (failed filters). Do not keep this end forever.
             } else {
                 if rec.tid() != last_tid {
+                    let before = pending.len();
                     pending.retain(|_, stored| stored.mtid() >= rec.tid());
+                    n_pending_drop += (before - pending.len()) as u64;
                     last_tid = rec.tid();
                 }
                 if pending.len() >= MAX_PENDING {
+                    let before = pending.len();
                     pending.retain(|_, stored| mate_still_ahead(stored, rec.tid(), rec.pos()));
+                    n_pending_drop += (before - pending.len()) as u64;
                     if pending.len() >= MAX_PENDING {
                         let drop_n = (pending.len() / 2).max(1);
                         let mut ranked: Vec<(i32, i64, Vec<u8>)> = pending
@@ -252,7 +264,7 @@ fn quantify_one_sample(
         } else {
             let hits = compatible_hits(&rec, &idx, rec.tid(), &cfg.strandedness);
             let ns = cigar_introns(&rec);
-            count_fragment(&hits, &ns, gene_introns_ix, &mut locus_c, &mut tx_c);
+            count_fragment(&hits, &ns, tx_introns_ix, &mut locus_c, &mut tx_c);
         }
     }
     n_pending_drop += pending.len() as u64;
@@ -304,9 +316,9 @@ pub fn quantify_gtf(
     let mut n_pending_drop_total = 0u64;
     if !samples.samples.is_empty() {
         let by_chrom = build_exon_index_by_chrom(&parsed.transcripts);
-        let gene_introns_ix = gene_introns(&parsed.transcripts);
+        let tx_introns_ix = tx_introns(&parsed.transcripts);
         let results = sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
-            quantify_one_sample(&samples.samples[si], &cfg, &by_chrom, &gene_introns_ix)
+            quantify_one_sample(&samples.samples[si], &cfg, &by_chrom, &tx_introns_ix)
         })?;
         for (si, slot) in results.into_iter().enumerate() {
             let (locus_c, tx_c, drops) = slot;

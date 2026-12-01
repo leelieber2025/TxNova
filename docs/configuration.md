@@ -5,7 +5,7 @@ and **unknown fields raise an error** rather than being silently ignored.
 `txnova init` writes a complete file with every default already filled in —
 this page explains what each one means and when you'd want to change it.
 
-Relative paths (`samples`, `genome.fasta`, `genome.annotation`,
+Relative paths (`output_dir`, `samples`, `genome.fasta`, `genome.annotation`,
 `genome.naming_annotation`, `genome.rmsk_bed`, `coding.hexamer_table`) resolve
 relative to the directory the config file is in, not your current working
 directory. A configured `genome.rmsk_bed` that is missing is a hard error.
@@ -43,8 +43,8 @@ residual loci), not just the final candidates.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `min_mapq` | int | `10` | Minimum mapping quality (Phred; 10 ≈ 90%). Common counting floor. |
-| `require_unique_nh` | bool | `false` | If `true`, drop reads unless `NH:i:1`. Multi-mappers are never down-weighted. |
+| `min_mapq` | int 0–255 | `10` | Minimum mapping quality (Phred; 10 ≈ 90%). Common counting floor. |
+| `require_unique_nh` | bool | `false` | If `true`, drop multi-mapping reads (`NH > 1`; reads without an `NH` tag are treated as unique). Multi-mappers are never down-weighted. |
 | `library_layout` | `auto` \| `paired` \| `single` | `auto` | `auto` detects paired vs. single-end per BAM during preflight. Set explicitly only if you want preflight to *reject* a BAM that doesn't match. |
 | `skip_duplicate` | `auto` \| `always` \| `never` | `auto` | Whether to skip reads flagged `0x400` (PCR/optical duplicate). `auto` counts all reads if preflight didn't see any duplicate-flagged reads in the BAM (i.e. you likely didn't mark duplicates), and skips them otherwise. |
 
@@ -67,7 +67,7 @@ DE and coding, which are separate stages).
 | `discontinuity_valley_bp` | int ≥ 1 | `200` | Length (bp) of the low-coverage valley required between locus and neighbor. |
 | `discontinuity_valley_max_mean` | float ≥ 0 | `1.0` | Maximum mean coverage allowed inside the valley window for it to still count as a discontinuity. |
 | `discontinuity_ratio` | float ≥ 0 | `0.1` | Valley coverage must drop to at most this fraction of flanking coverage. |
-| `discontinuity_min_treat_samples` | int ≥ 1 or `null` | `1` | Minimum number of treat samples that must independently show the discontinuity. |
+| `discontinuity_min_treat_samples` | int ≥ 1 or `null` | `1` | Minimum number of detecting treat samples (or all detecting cohort samples in catalog-only runs) that must independently show the discontinuity. `null` requires every detecting sample to pass. |
 | `reject_bridging_junction` | bool | `true` | Reject a locus if there's a spliced read bridging it to the nearest same-strand gene — that's evidence it's actually part of that gene's transcript, not a separate locus. |
 | `bridge_min_reads` | int ≥ 1 | `2` | Minimum spliced-bridge read count needed to trigger the rejection above. |
 | `transcript_min_nt` | int ≥ 1 | `100` | Minimum spliced length (nt). Not the 200 nt lncRNA biotype cutoff — a shorter two-exon residual is still shown. |
@@ -113,8 +113,8 @@ gate-(and DE-)passing loci. Runs after `filters` and `de`.
 | `hexamer_coding_min` | float | `0.0` | Hexamer log-likelihood above which a locus is called `coding_label = coding`. Published CPAT cutoffs do not apply. |
 | `hexamer_noncoding_max` | float | `0.0` | Score at or below which a locus is called `noncoding`. Between `hexamer_noncoding_max` and `hexamer_coding_min` is `ambiguous`. No ORF at `min_orf_aa` is `no_orf`. |
 | `hexamer_table` | path or `null` | `null` | `null` uses the packaged CPAT table for the resolved species (`Mouse_Hexamer.tsv` or `Human_Hexamer.tsv`). |
-| `fold` | bool | `true` | Build 3D models for the **top 30** gene-like loci — AlphaFold DB for named loci, ESMFold for unnamed ones. **Requires internet access.** Network failures are recorded as warnings, not fatal. |
-| `orphan` | bool | `true` | Same top 30: UCSC conservation (phyloP/phastCons) and EBI HMMER/Pfam. **Requires internet access.** Same fail-soft behavior. |
+| `fold` | bool | `true` | Build 3D models for the **top 30** gene-like loci — AlphaFold DB for named loci, ESMFold for unnamed ones — plus UniProt and Foldseek annotation. **Requires internet access.** Network failures are recorded as warnings, not fatal. |
+| `orphan` | bool | `true` | Same top 30 (and Stage 2 `gene_rank`): UCSC conservation (phyloP/phastCons) and EBI HMMER/Pfam. **Requires internet access.** Same fail-soft behavior. |
 
 See [Installation § network access](installation.md#optional-network-access-for-structure-and-conservation)
 if you need to disable `fold`/`orphan` for an offline run.

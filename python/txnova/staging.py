@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
+import uuid
 from pathlib import Path
 
 from txnova.logging import get_logger
 
 STAGING_PREFIX = ".txnova_staging_"
 log = get_logger("txnova.staging")
+
+
+def _local_host() -> str:
+    return socket.gethostname().replace("/", "_").replace(" ", "_")
 
 
 def process_is_alive(pid: int) -> bool:
@@ -29,18 +35,33 @@ def process_is_alive(pid: int) -> bool:
     return True
 
 
+def _parse_staging_owner(suffix: str) -> tuple[str | None, int] | None:
+    # Legacy format: "<pid>"
+    if suffix.isdigit():
+        return None, int(suffix)
+    # Current format: "<host>_<pid>_<token>"
+    parts = suffix.rsplit("_", 2)
+    if len(parts) == 3 and parts[1].isdigit():
+        return parts[0], int(parts[1])
+    return None
+
+
 def remove_orphan_staging(outdir: Path) -> list[str]:
     removed: list[str] = []
     if not outdir.is_dir():
         return removed
+    local_host = _local_host()
     for child in outdir.iterdir():
         if not child.is_dir() or not child.name.startswith(STAGING_PREFIX):
             continue
         suffix = child.name[len(STAGING_PREFIX) :]
-        try:
-            pid = int(suffix)
-        except ValueError:
+        parsed = _parse_staging_owner(suffix)
+        if parsed is None:
             log.warning("skipping unrecognized staging directory %s", child)
+            continue
+        host, pid = parsed
+        if host is not None and host != local_host:
+            log.warning("keeping staging %s owned by remote host %s", child, host)
             continue
         if process_is_alive(pid):
             log.warning("keeping staging %s owned by running pid %s", child, pid)
@@ -54,7 +75,8 @@ def remove_orphan_staging(outdir: Path) -> list[str]:
 class StagingDir:
     def __init__(self, outdir: Path) -> None:
         self.outdir = outdir
-        self.path = outdir / f"{STAGING_PREFIX}{os.getpid()}"
+        token = uuid.uuid4().hex[:8]
+        self.path = outdir / f"{STAGING_PREFIX}{_local_host()}_{os.getpid()}_{token}"
 
     def __enter__(self) -> StagingDir:
         self.outdir.mkdir(parents=True, exist_ok=True)

@@ -99,13 +99,15 @@ def is_model_gtf_line(line: str) -> bool:
 
 
 def _write_model_gtf(src: Path, dest: Path) -> int:
-    """Stream gene/transcript/exon into a new file. Never share the source inode."""
-    if dest.exists() or dest.is_symlink():
-        dest.unlink()
+    """Stream gene/transcript/exon into a new file atomically. Never share the source inode."""
+    import os
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     n_tx = 0
     with (
         src.open(encoding="utf-8", errors="replace") as fh,
-        dest.open("w", encoding="utf-8") as out,
+        tmp.open("w", encoding="utf-8") as out,
     ):
         for line in fh:
             if not is_model_gtf_line(line):
@@ -114,6 +116,7 @@ def _write_model_gtf(src: Path, dest: Path) -> int:
             cols = line.split("\t", 3)
             if len(cols) >= 3 and cols[2] == "transcript":
                 n_tx += 1
+    os.replace(tmp, dest)
     return n_tx
 
 

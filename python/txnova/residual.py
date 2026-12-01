@@ -354,11 +354,11 @@ def cluster_junctions(
 
 
 def representative_introns(members: list[dict]) -> list[dict]:
-    """Non-overlapping chain; prefer higher treat_sum, then shorter intron."""
+    """Non-overlapping chain; prefer higher support_sum/treat_sum, then genomic order."""
     ordered = sorted(
         members,
         key=lambda r: (
-            -float(r.get("support_sum", r.get("treat_sum") or 0)),
+            -float(_member_int(r, "support_sum") or _member_int(r, "treat_sum")),
             int(r["start"]),
             int(r["end"]),
         ),
@@ -366,7 +366,8 @@ def representative_introns(members: list[dict]) -> list[dict]:
     chain: list[dict] = []
     for r in ordered:
         s, e = int(r["start"]), int(r["end"])
-        if any(s <= int(c["end"]) and int(c["start"]) <= e for c in chain):
+        # Require at least 1 bp between consecutive introns so internal exons are non-empty.
+        if any(s <= int(c["end"]) + 1 and int(c["start"]) <= e + 1 for c in chain):
             continue
         chain.append(r)
     chain.sort(key=lambda r: int(r["start"]))
@@ -393,15 +394,19 @@ def exon_structure(
         exons.append((int(a["end"]) + 1, int(b["start"]) - 1))
     exons.append((last + 1, right))
     exons = [(s, e) for s, e in exons if e >= s]
+    if not exons:
+        return "", 0, 0, 0
     struct = ",".join(f"{s}-{e}" for s, e in exons)
-    return struct, len(exons), start, right
+    return struct, len(exons), exons[0][0], exons[-1][1]
 
 
-def _rebuild_exons(intron_structure: str, left: int, right: int) -> tuple[str, int, int, int, int]:
-    """Spliced model from intron chain + terminal bounds. length last."""
+def _rebuild_exons(
+    intron_structure: str, left: int, right: int
+) -> tuple[str, int, int, int, int, str]:
+    """Spliced model from intron chain + terminal bounds. Returns (exons, n_exons, s, e, len, introns)."""
     introns = parse_exons(intron_structure)
     if not introns:
-        return "", 0, 0, 0, 0
+        return "", 0, 0, 0, 0, ""
     first, last = introns[0][0], introns[-1][1]
     exons: list[tuple[int, int]] = []
     if left < first:
@@ -412,11 +417,13 @@ def _rebuild_exons(intron_structure: str, left: int, right: int) -> tuple[str, i
         exons.append((last + 1, right))
     exons = [(s, e) for s, e in exons if e >= s]
     if not exons:
-        return "", 0, first, last, 0
+        return "", 0, first, last, 0, ""
     loc_s, loc_e = exons[0][0], exons[-1][1]
     struct = ",".join(f"{s}-{e}" for s, e in exons)
+    kept_introns = [(a[1] + 1, b[0] - 1) for a, b in zip(exons, exons[1:]) if b[0] - 1 >= a[1] + 1]
+    intron_str = ",".join(f"{s}-{e}" for s, e in kept_introns)
     length = sum(e - s + 1 for s, e in exons)
-    return struct, len(exons), loc_s, loc_e, length
+    return struct, len(exons), loc_s, loc_e, length, intron_str
 
 
 def clip_terminals_from_genes(
@@ -485,7 +492,7 @@ def apply_terminal_extents(
             left = intron_s
         if right < intron_e + 1:
             right = intron_e
-        struct, n_exons, loc_s, loc_e, length = _rebuild_exons(
+        struct, n_exons, loc_s, loc_e, length, intron_str = _rebuild_exons(
             str(rec["intron_structure"]), left, right
         )
         # Keep an intact intron chain even when a terminal has only its minimum length.
@@ -497,6 +504,7 @@ def apply_terminal_extents(
         rec["n_exons"] = n_exons
         rec["length_nt"] = length
         rec["exon_structure"] = struct
+        rec["intron_structure"] = intron_str
         rec["locus_coord"] = f"{rec['chrom']}:{loc_s}-{loc_e}:{rec['strand']}"
         _assign_locus_nearest(rec, genes)
         rows.append(rec)
@@ -679,7 +687,10 @@ def cluster_leak(
             chrom, strand = str(rec["chrom"]), str(rec["strand"])
             if overlaps_gene_body(chrom, span_s, span_e, genes):
                 continue
-            _name, close_d = nearest_same_strand(chrom, span_s, span_e, strand, genes)
+            if strand in {".", "", "*", "nan", "NA"}:
+                _name, close_d = nearest_any_strand(chrom, span_s, span_e, genes)
+            else:
+                _name, close_d = nearest_same_strand(chrom, span_s, span_e, strand, genes)
             if close_d is not None and close_d < CLOSE_SAME_STRAND_NT:
                 continue
             if close_to_small_rna(chrom, span_s, span_e, genes):
@@ -723,7 +734,7 @@ def _clip_record_terminals(
         left = intron_s
     if right < intron_e + 1:
         right = intron_e
-    struct, n_exons, loc_s, loc_e, length = _rebuild_exons(
+    struct, n_exons, loc_s, loc_e, length, intron_str = _rebuild_exons(
         str(rec["intron_structure"]), left, right
     )
     if n_exons < 2:
@@ -733,6 +744,7 @@ def _clip_record_terminals(
     rec["n_exons"] = n_exons
     rec["length_nt"] = length
     rec["exon_structure"] = struct
+    rec["intron_structure"] = intron_str
     rec["locus_coord"] = f"{rec['chrom']}:{loc_s}-{loc_e}:{rec['strand']}"
     return rec
 

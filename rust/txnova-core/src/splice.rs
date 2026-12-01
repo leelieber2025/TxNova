@@ -23,7 +23,7 @@ pub fn infer_unstranded_plus(t: &Transcript, fa: &FastaIndex) -> Result<bool> {
     let mut plus_can = 0usize;
     let mut minus_can = 0usize;
     for &(intron_g_start, intron_g_end) in &introns {
-        if intron_g_end < intron_g_start + 3 {
+        if intron_g_end.saturating_sub(intron_g_start) < 3 {
             continue;
         }
         let fwd = (
@@ -83,7 +83,7 @@ pub fn splice_features(
     let mut n_can = 0usize;
     for &(intron_g_start, intron_g_end) in &introns {
         // Donor + acceptor are 2 bp each; shorter than 4 bp cannot be scored.
-        if intron_g_end < intron_g_start + 3 {
+        if intron_g_end.saturating_sub(intron_g_start) < 3 {
             donors.push("NN".into());
             acceptors.push("NN".into());
             continue;

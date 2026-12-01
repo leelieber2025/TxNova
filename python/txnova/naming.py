@@ -32,8 +32,9 @@ def load_gene_bodies(gtf: Path) -> dict[str, list[tuple[int, int, str, str, str,
     if not gtf.is_file():
         raise TxNovaError(f"naming annotation not found: {gtf}")
     by_chrom: dict[str, list[tuple[int, int, str, str, str, str]]] = defaultdict(list)
-    # gene_id → (chrom_key, start, end, strand, name, type, id)
-    tx_span: dict[str, tuple[str, int, int, str, str, str, str]] = {}
+    gene_seen: set[tuple[str, str]] = set()
+    # (chrom_key, gene_id) → (chrom_key, start, end, strand, name, type, id)
+    tx_span: dict[tuple[str, str], tuple[str, int, int, str, str, str, str]] = {}
     with gtf.open(encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if not line or line.startswith("#"):
@@ -55,17 +56,20 @@ def load_gene_bodies(gtf: Path) -> dict[str, list[tuple[int, int, str, str, str,
                 attrs.get("gene_id", ""),
             )
             ck = chrom_key(p[0])
+            gid = rec[5]
             if p[2] == "gene":
                 by_chrom[ck].append(rec)
+                if gid:
+                    gene_seen.add((ck, gid))
                 continue
-            gid = rec[5]
             if not gid:
                 continue
-            prev = tx_span.get(gid)
+            span_key = (ck, gid)
+            prev = tx_span.get(span_key)
             if prev is None:
-                tx_span[gid] = (ck, start, end, rec[2], rec[3], rec[4], gid)
+                tx_span[span_key] = (ck, start, end, rec[2], rec[3], rec[4], gid)
             else:
-                tx_span[gid] = (
+                tx_span[span_key] = (
                     prev[0],
                     min(prev[1], start),
                     max(prev[2], end),
@@ -74,9 +78,9 @@ def load_gene_bodies(gtf: Path) -> dict[str, list[tuple[int, int, str, str, str,
                     prev[5] or rec[4],
                     gid,
                 )
-    if by_chrom:
-        return by_chrom
-    for ck, start, end, strand, name, typ, gid in tx_span.values():
+    for (ck, gid), (_, start, end, strand, name, typ, _) in tx_span.items():
+        if (ck, gid) in gene_seen:
+            continue
         by_chrom[ck].append((start, end, strand, name, typ, gid))
     return by_chrom
 
@@ -160,5 +164,11 @@ def label_candidate_file(
     rows: list[SampleRow],
     genes: dict[str, list[tuple[int, int, str, str, str, str]]],
 ) -> None:
-    df = pd.read_csv(path, sep="\t") if path.is_file() else pd.DataFrame()
+    if path.is_file() and path.stat().st_size > 0:
+        try:
+            df = pd.read_csv(path, sep="\t")
+        except pd.errors.EmptyDataError:
+            df = pd.DataFrame()
+    else:
+        df = pd.DataFrame()
     write_candidates(annotate_table(df, genes), path, rows)

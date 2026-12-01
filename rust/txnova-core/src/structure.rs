@@ -295,7 +295,7 @@ pub fn structure_scan(
         ],
         &rows,
     )?;
-    Ok(reps.len())
+    Ok(preps.len())
 }
 
 fn scan_one_sample(

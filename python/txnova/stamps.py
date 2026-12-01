@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +59,9 @@ def write_stamp(
     payload: dict[str, Any] = {"fingerprint": fingerprint}
     if outputs is not None:
         payload["outputs"] = outputs
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def stamp_matches(path: Path, expected: dict[str, Any]) -> bool:
@@ -66,7 +69,7 @@ def stamp_matches(path: Path, expected: dict[str, Any]) -> bool:
         return False
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return False
     if not isinstance(got, dict) or "fingerprint" not in got:
         return False
@@ -78,7 +81,7 @@ def stamp_outputs(path: Path) -> dict[str, Any]:
         return {}
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return {}
     if not isinstance(got, dict):
         return {}

@@ -51,7 +51,7 @@ PLDDT_BANDS = (
 
 def taxon_for_species(species: str) -> int:
     s = (species or "").strip().lower()
-    if s in {"human", "homo sapiens", "hsapiens"}:
+    if s in {"human", "homo sapiens", "hsapiens", "hsa"}:
         return HUMAN_TAXON
     return MOUSE_TAXON
 
@@ -96,22 +96,56 @@ def mean_ca_b_factor(pdb_text: str) -> float | None:
     return mean
 
 
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    import os
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+
+
+def _safe_locus_filename(locus: str) -> str:
+    if not locus or "/" in locus or "\\" in locus or ".." in locus or locus in {".", ".."}:
+        raise TxNovaError(f"unsafe locus_id for filename: {locus!r}")
+    return locus
+
+
 def _http_get(url: str, timeout: int = 60) -> bytes:
+    import time
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise TxNovaError(f"refusing non-HTTPS URL: {url!r}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     last: Exception | None = None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as e:
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in _RETRYABLE_STATUS or attempt == 2:
+                raise
+            time.sleep(min(8, 2**attempt))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
             if attempt == 2:
                 raise
+            time.sleep(min(8, 2**attempt))
     assert last is not None
     raise last  # pragma: no cover
 
 
 def _http_post(url: str, data: bytes, timeout: int = 300) -> bytes:
+    import time
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise TxNovaError(f"refusing non-HTTPS URL: {url!r}")
     last: Exception | None = None
     for attempt in range(3):
         req = urllib.request.Request(
@@ -123,10 +157,16 @@ def _http_post(url: str, data: bytes, timeout: int = 300) -> bytes:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as e:
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in _RETRYABLE_STATUS or attempt == 2:
+                raise
+            time.sleep(min(8, 2**attempt))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
             if attempt == 2:
                 raise
+            time.sleep(min(8, 2**attempt))
     assert last is not None
     raise last  # pragma: no cover
 
@@ -150,19 +190,23 @@ def resolve_uniprot(gene: str, taxon: int) -> str | None:
 
 
 def fetch_alphafold(uniprot: str, dest: Path) -> str:
-    recs = json.loads(_http_get(AF_API.format(acc=uniprot)).decode())
+    acc = urllib.parse.quote(uniprot, safe="")
+    recs = json.loads(_http_get(AF_API.format(acc=acc)).decode())
     if not recs:
         raise TxNovaError(f"no AlphaFold DB model for {uniprot}")
     url = recs[0].get("pdbUrl")
     if not url:
         raise TxNovaError(f"AlphaFold record for {uniprot} has no pdbUrl")
-    dest.write_bytes(_http_get(url))
+    parsed = urllib.parse.urlparse(str(url))
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise TxNovaError(f"AlphaFold pdbUrl for {uniprot} is not a valid HTTPS URL")
+    _atomic_write_bytes(dest, _http_get(str(url)))
     return dest.read_text(encoding="utf-8", errors="replace")
 
 
 def predict_esmfold(sequence: str, dest: Path) -> str:
     seq = "".join(sequence.split()).upper()
-    dest.write_bytes(_http_post(ESMFOLD_URL, seq.encode("ascii"), timeout=300))
+    _atomic_write_bytes(dest, _http_post(ESMFOLD_URL, seq.encode("ascii"), timeout=300))
     return dest.read_text(encoding="utf-8", errors="replace")
 
 
@@ -187,8 +231,8 @@ def render_structure_embed(
     Loads 3Dmol.js from jsDelivr using the module-loading pattern expected by
     Sphinx and Read the Docs pages.
     """
-    width_css = f"{width}px" if isinstance(width, int) else str(width)
-    height_css = f"{height}px" if isinstance(height, int) else str(height)
+    width_css = html.escape(f"{width}px" if isinstance(width, int) else str(width), quote=True)
+    height_css = html.escape(f"{height}px" if isinstance(height, int) else str(height), quote=True)
     raw_id = viewer_id or hashlib.md5(f"{title}\n{pdb_text}".encode()).hexdigest()[:12]
     vid = re.sub(r"[^A-Za-z0-9_]", "_", raw_id)
     if vid[0].isdigit():
@@ -202,7 +246,9 @@ def render_structure_embed(
             f"source {html.escape(source)} · mean pLDDT {html.escape(plddt)}.{extra}<br>"
             f"pLDDT: {_plddt_legend()}</p>\n"
         )
-    pdb_js = json.dumps(pdb_text)
+    pdb_js = (
+        json.dumps(pdb_text).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    )
     cdn_js = json.dumps(THREEDMOL_JS)
     return f"""{head}<div id="3dmolviewer_{vid}" class="txnova-fold" style="position: relative; width: {width_css}; height: {height_css};">
 <p id="3dmolwarning_{vid}" style="background-color:#ffcccc;color:black">3Dmol.js failed to load for some reason. Please check your browser console for error messages.<br></p>
@@ -420,8 +466,9 @@ def fold_peptides(
             )
             continue
 
-        pdb_path = out_dir / f"{locus}.pdb"
-        html_path = out_dir / f"{locus}.html"
+        safe_locus = _safe_locus_filename(locus)
+        pdb_path = out_dir / f"{safe_locus}.pdb"
+        html_path = out_dir / f"{safe_locus}.html"
         uniprot = ""
         err = ""
         pdb_text = ""
@@ -433,6 +480,21 @@ def fold_peptides(
                 else:
                     pdb_text = fetch_alphafold(uniprot, pdb_path)
             if source == "esmfold":
+                if n_aa > ESMFOLD_MAX_AA:
+                    rows.append(
+                        {
+                            "locus_id": locus,
+                            "source": "skipped",
+                            "gene": gene,
+                            "uniprot": "",
+                            "n_aa": n_aa,
+                            "mean_plddt": "",
+                            "pdb": "",
+                            "html": "",
+                            "error": f"peptide {n_aa} aa exceeds ESMFold public limit {ESMFOLD_MAX_AA}",
+                        }
+                    )
+                    continue
                 pdb_text = predict_esmfold(seq, pdb_path)
         except Exception as e:
             err = str(e)
@@ -485,6 +547,19 @@ def fold_peptides(
 
     import pandas as pd
 
-    pd.DataFrame(rows).to_csv(out_dir / "structures.tsv", sep="\t", index=False)
+    struct_cols = [
+        "locus_id",
+        "source",
+        "gene",
+        "uniprot",
+        "n_aa",
+        "mean_plddt",
+        "pdb",
+        "html",
+        "error",
+    ]
+    pd.DataFrame(rows, columns=struct_cols).to_csv(
+        out_dir / "structures.tsv", sep="\t", index=False
+    )
     _write_index(out_dir, rows)
     return rows

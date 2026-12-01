@@ -150,7 +150,7 @@ fn classify_transcript(t: &Transcript, idx: &RefIdx, sample_strandedness: &str) 
     let mut any_exon = false;
     let mut same_exon = false;
     let mut anti_exon = false;
-    let mut overlap_len: HashMap<String, u64> = HashMap::new();
+    let mut overlap_len: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
 
     for e in &t.exons {
         for hit in ex_ix.overlapping(e.start, e.end) {
@@ -189,8 +189,10 @@ fn classify_transcript(t: &Transcript, idx: &RefIdx, sample_strandedness: &str) 
     }
 
     if same_exon {
-        // nearest overlapping ref transcript = max shared exon overlap
-        let best = overlap_len.into_iter().max_by_key(|(_, n)| *n);
+        // nearest overlapping ref transcript = max shared exon overlap (deterministic tie-break)
+        let best = overlap_len
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
         if let Some((tid, _)) = best {
             for hit in tx_ix.overlapping(t0, t1) {
                 if hit.data.transcript_id == tid && (t0 < hit.data.start || t1 > hit.data.end) {

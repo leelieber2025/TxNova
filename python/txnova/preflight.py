@@ -106,10 +106,11 @@ def run_preflight(cfg: TxNovaConfig, rows: list[SampleRow]) -> dict[str, Any]:
     if cfg.de.enabled:
         try:
             import pydeseq2  # noqa: F401
-        except ImportError as e:
-            raise TxNovaError(
+        except ImportError:
+            report["ok"] = False
+            report["errors"] = list(report.get("errors") or []) + [
                 "de.enabled but pydeseq2 is not installed. pip install 'txnova'"
-            ) from e
+            ]
     return report
 
 
