@@ -61,11 +61,7 @@ def load_rmsk(path: Path) -> dict[str, list[tuple[int, int]]]:
     with fh:
         for i, line in enumerate(fh, start=1):
             stripped = line.strip()
-            if (
-                not stripped
-                or stripped.startswith("#")
-                or stripped.startswith(("track ", "browser "))
-            ):
+            if not stripped or stripped.startswith(("#", "track ", "browser ")):
                 continue
             p = line.rstrip("\r\n").split("\t")
             if len(p) < 3:
