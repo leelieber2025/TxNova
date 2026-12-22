@@ -780,3 +780,86 @@ def test_leak_shared_min_weight_configurable() -> None:
     assert out_default.iloc[0]["cohort"] == "silent"
     out_strict, _ = cluster_leak(leak, shared_min_weight=0.15)
     assert out_strict.iloc[0]["cohort"] == "shared"
+
+
+def test_uniprot_transient_failure_not_cached_and_no_esmfold_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """UniProt network outage must record error, skip cache, not fall back to ESMFold,
+    and recover to AlphaFold / UniProt description on rerun.
+    """
+    from txnova import fold as fold_mod
+    from txnova import function as fn_mod
+
+    cache_dir = tmp_path / ".net_cache"
+    fold_dir = tmp_path / "fold"
+    peps = tmp_path / "peptides.fa"
+    peps.write_text(">L1|t|60\nM" + "A" * 59 + "\n", encoding="utf-8")
+    table = tmp_path / "loci.tsv"
+    table.write_text(
+        "locus_id\tnamed_overlap\tnamed_gene_name\nL1\tprotein_coding\tActb\n",
+        encoding="utf-8",
+    )
+
+    offline = [True]
+    esmfold_called = [False]
+
+    def fake_get(url: str, timeout: int = 60) -> bytes:
+        if offline[0]:
+            raise OSError("network unreachable")
+        return json.dumps({"results": [{"primaryAccession": "P60710"}]}).encode()
+
+    def fake_af(uniprot: str, dest: Path) -> str:
+        txt = f"REMARK AF_{uniprot}\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 92.00\n"
+        dest.write_text(txt, encoding="utf-8")
+        return txt
+
+    def fake_esm(seq: str, dest: Path) -> str:
+        esmfold_called[0] = True
+        raise AssertionError("named protein must not fall back to ESMFold on UniProt outage")
+
+    monkeypatch.setattr(fold_mod, "_http_get", fake_get)
+    monkeypatch.setattr(fold_mod, "fetch_alphafold", fake_af)
+    monkeypatch.setattr(fold_mod, "predict_esmfold", fake_esm)
+
+    # Run 1 (offline): error recorded, no ESMFold call, not cached
+    rows1 = fold_mod.fold_peptides(
+        peps, [table], fold_dir, species="mouse", min_aa=50, cache_dir=cache_dir
+    )
+    assert not esmfold_called[0]
+    assert rows1[0]["error"]
+    assert _table_error_count(fold_dir / "structures.tsv", "error") == 1
+
+    # Run 2 (back online): retries and gets AlphaFold
+    offline[0] = False
+    rows2 = fold_mod.fold_peptides(
+        peps, [table], fold_dir, species="mouse", min_aa=50, cache_dir=cache_dir
+    )
+    assert rows2[0]["source"] == "alphafold"
+    assert rows2[0]["uniprot"] == "P60710"
+    assert rows2[0]["error"] == ""
+    assert _table_error_count(fold_dir / "structures.tsv", "error") == 0
+
+    # Now test uniprot_function transient outage -> recovery
+    fn_offline = [True]
+
+    def fake_http_json(url: str, timeout: int = 60) -> dict:
+        if fn_offline[0]:
+            raise OSError("network unreachable")
+        return {
+            "comments": [{"commentType": "FUNCTION", "texts": [{"value": "Actin cytoskeleton"}]}]
+        }
+
+    monkeypatch.setattr(fn_mod, "_http_json", fake_http_json)
+    monkeypatch.setattr(fn_mod, "foldseek_search", lambda _p: [])
+
+    out1 = fn_mod.annotate_structures(fold_dir, cache_dir=cache_dir)
+    assert out1.iloc[0]["curated_function"] == ""
+    assert out1.iloc[0]["error"]
+    assert _table_error_count(fold_dir / "function.tsv", "error") == 1
+
+    fn_offline[0] = False
+    out2 = fn_mod.annotate_structures(fold_dir, cache_dir=cache_dir)
+    assert out2.iloc[0]["curated_function"] == "Actin cytoskeleton"
+    assert out2.iloc[0]["error"] == ""
+    assert _table_error_count(fold_dir / "function.tsv", "error") == 0

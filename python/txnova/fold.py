@@ -172,6 +172,12 @@ def _http_post(url: str, data: bytes, timeout: int = 300) -> bytes:
 
 
 def resolve_uniprot(gene: str, taxon: int) -> str | None:
+    """Resolve a gene symbol to a reviewed UniProt accession.
+
+    Returns `None` only when UniProt confirms no matching entry (empty results
+    or HTTP 404). Network / timeout / 5xx errors propagate so callers do not
+    treat transient failures as missing entries or fall back to ESMFold.
+    """
     gene = (gene or "").strip()
     if not gene or gene in {"NA", "nan"}:
         return None
@@ -180,10 +186,11 @@ def resolve_uniprot(gene: str, taxon: int) -> str | None:
     q = urllib.parse.quote(f"gene_exact:{gene} AND organism_id:{taxon} AND reviewed:true")
     try:
         raw = _http_get(UNIPROT_SEARCH.format(query=q))
-        hits = json.loads(raw.decode()).get("results") or []
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        log.warning("UniProt lookup failed for %s: %s", gene, e)
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    hits = json.loads(raw.decode()).get("results") or []
     if not hits:
         return None
     return hits[0].get("primaryAccession")

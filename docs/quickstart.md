@@ -108,11 +108,12 @@ fold/orphan steps. Unchanged stages are skipped (`output_dir/stamps/`);
 `--force` ignores stamps and reruns every stage.
 
 A run against real data can take anywhere from minutes to hours depending on
-BAM size and sample count — BAM scans (leak / quantify) and the
-network-backed structure/conservation steps dominate. See
+BAM size and sample count — BAM scans (leak / quantify) dominate, and optional
+network-backed structure/conservation steps (`coding.fold`, `coding.orphan`,
+both `false` by default) add outbound API time when enabled. See
 [Installation § network
 access](installation.md#optional-network-access-for-structure-and-conservation)
-if you want to skip the latter.
+for details.
 
 ## 7. Read the output
 

@@ -34,15 +34,16 @@ Core Python dependencies come with the wheel: `typer`, `pydantic`, `pyyaml`,
 
 ## Optional: network access for structure and conservation
 
-Two steps make outbound HTTPS calls. Both default **on**:
+Two optional steps make outbound HTTPS calls. Both default **off** (`false`) so
+unpublished peptide sequences and coordinates are not uploaded unless you opt in:
 
 | Config flag | Calls | What it adds |
 |---|---|---|
 | `coding.fold: true` | AlphaFold DB, ESMFold, UniProt, Foldseek | 3D models and structural-homolog search for the top 30 gene-like loci |
 | `coding.orphan: true` | UCSC, EBI HMMER/Pfam | Conservation and Pfam on those same top 30 (and Stage 2 ranking) |
 
-Network failures are warnings and do **not** fail the run. On an offline
-node, set both to `false` (see [Configuration](configuration.md#coding)).
+Transient network failures are recorded as warnings and retried on the next run
+without failing the pipeline (see [Configuration](configuration.md#coding)).
 
 ## Next steps
 

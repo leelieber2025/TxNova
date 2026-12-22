@@ -81,14 +81,21 @@ def _http_json(url: str, timeout: int = 60) -> dict:
 
 
 def uniprot_function(acc: str) -> str:
+    """Fetch Swiss-Prot FUNCTION text for `acc`.
+
+    Returns `""` when the entry has no FUNCTION comment or returns HTTP 404.
+    Transient network / timeout / 5xx errors propagate so callers record the
+    error instead of caching an empty string.
+    """
     if not acc:
         return ""
+    q_acc = urllib.parse.quote(acc, safe="")
     try:
-        q_acc = urllib.parse.quote(acc, safe="")
         data = _http_json(UNIPROT.format(acc=q_acc), timeout=45)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        log.warning("UniProt function failed for %s: %s", acc, e)
-        return ""
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return ""
+        raise
     bits = []
     for c in data.get("comments") or []:
         if c.get("commentType") != "FUNCTION":
@@ -239,16 +246,24 @@ def annotate_structures(fold_dir: Path, *, cache_dir: Path | None = None) -> pd.
             hits = list(cached_entry.get("hits") or [])[:TOP_N]
             err = str(cached_entry.get("error") or "")
         else:
-            curated = uniprot_function(acc) if acc else ""
+            curated = ""
+            uniprot_err = ""
+            if acc:
+                try:
+                    curated = uniprot_function(acc)
+                except Exception as e:
+                    uniprot_err = f"UniProt {acc}: {e}"
+                    log.warning("UniProt function failed for %s: %s", acc, e)
             hits = []
-            err = ""
+            fs_err = ""
             if pdb_bytes:
                 try:
                     hits = foldseek_search(pdb)[:TOP_N]
                     log.info("%s Foldseek %s hits", locus, len(hits))
                 except Exception as e:
-                    err = str(e)
+                    fs_err = str(e)
                     log.warning("Foldseek failed for %s: %s", locus, e)
+            err = "; ".join(x for x in (uniprot_err, fs_err) if x)
             if not is_transient_error(err):
                 cache.put(
                     "function",
