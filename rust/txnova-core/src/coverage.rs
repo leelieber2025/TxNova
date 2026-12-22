@@ -2,6 +2,7 @@ use crate::error::{CoreError, Result};
 use crate::gtf::Transcript;
 use rust_htslib::bam::record::Record;
 use rust_htslib::bam::Read;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub fn inferred_strand(rec: &Record, strandedness: &str) -> Option<char> {
@@ -136,15 +137,16 @@ pub fn transcript_introns(t: &Transcript) -> Vec<(u64, u64)> {
 }
 
 /// True if a CIGAR `N` has one splice boundary inside the locus span
-/// `[t.start(), t.end()]` and the other boundary at an exon boundary of the
-/// nearest annotated gene. Does not depend on terminal exon coordinates, so
-/// terminal extension drift and internal-exon bridges are both caught.
+/// `[t.start(), t.end()]` and the other boundary at any annotated exon boundary
+/// on the chromosome (same strand when stranded, any strand when unstranded).
+/// Does not depend on terminal exon coordinates or only the single nearest gene.
 pub fn is_bridge(
     ns: &[(u64, u64)],
     t: &Transcript,
-    gene_exons: &[(u64, u64)],
+    ref_exon_starts: &HashSet<u64>,
+    ref_exon_ends: &HashSet<u64>,
 ) -> bool {
-    if gene_exons.is_empty() || ns.is_empty() {
+    if (ref_exon_starts.is_empty() && ref_exon_ends.is_empty()) || ns.is_empty() {
         return false;
     }
     let t_start = t.start();
@@ -154,7 +156,7 @@ pub fn is_bridge(
         let don_base = s.saturating_sub(1);
         if don_base >= t_start && don_base <= t_end {
             let acc_exon_start = e.saturating_add(1);
-            if gene_exons.iter().any(|&(es, _)| es == acc_exon_start) {
+            if ref_exon_starts.contains(&acc_exon_start) {
                 return true;
             }
         }
@@ -162,7 +164,7 @@ pub fn is_bridge(
         let acc_base = e.saturating_add(1);
         if acc_base >= t_start && acc_base <= t_end {
             let don_exon_end = s.saturating_sub(1);
-            if gene_exons.iter().any(|&(_, ee)| ee == don_exon_end) {
+            if ref_exon_ends.contains(&don_exon_end) {
                 return true;
             }
         }
@@ -212,7 +214,8 @@ pub fn scan_locus_sample(
     chrom: &str,
     t: &Transcript,
     gap: Option<(u64, u64)>,
-    gene_exons: &[(u64, u64)],
+    ref_exon_starts: &HashSet<u64>,
+    ref_exon_ends: &HashSet<u64>,
     mask_intervals: &[(u64, u64)],
     valley_bp: u64,
     window_bp: u64,
@@ -291,7 +294,7 @@ pub fn scan_locus_sample(
                     junc_seen[i].insert(key.clone());
                 }
             }
-            if is_bridge(&ns, t, gene_exons) {
+            if is_bridge(&ns, t, ref_exon_starts, ref_exon_ends) {
                 bridge_seen.insert(key);
             }
         }
@@ -466,6 +469,7 @@ mod tests {
     #[test]
     fn is_bridge_catches_extended_terminal_and_internal_exon() {
         use super::is_bridge;
+        use std::collections::HashSet;
         let t = Transcript {
             chrom: "chr1".into(),
             strand: '+',
@@ -478,16 +482,16 @@ mod tests {
                 Exon { start: 180, end: 250 },
             ],
         };
-        let gene_exons = vec![(1000, 1200)];
-        // Original splice from 200 to 1000 (N = 201..999), even though t.end() is now 250.
-        assert!(is_bridge(&[(201, 999)], &t, &gene_exons));
+        let starts: HashSet<u64> = [500, 1000].into_iter().collect();
+        let ends: HashSet<u64> = [50, 700, 1200].into_iter().collect();
+        // Original splice from 200 to 1000 (skipping intervening gene at 500..700).
+        assert!(is_bridge(&[(201, 999)], &t, &starts, &ends));
         // Internal exon splice from 140 to 1000 (N = 141..999).
-        assert!(is_bridge(&[(141, 999)], &t, &gene_exons));
+        assert!(is_bridge(&[(141, 999)], &t, &starts, &ends));
         // Unrelated internal junction does not bridge.
-        assert!(!is_bridge(&[(141, 179)], &t, &gene_exons));
+        assert!(!is_bridge(&[(141, 179)], &t, &starts, &ends));
         // Mirror: novel right of gene.
-        let gene_left = vec![(10, 50)];
-        assert!(is_bridge(&[(51, 99)], &t, &gene_left));
-        assert!(is_bridge(&[(51, 179)], &t, &gene_left));
+        assert!(is_bridge(&[(51, 99)], &t, &starts, &ends));
+        assert!(is_bridge(&[(51, 179)], &t, &starts, &ends));
     }
 }

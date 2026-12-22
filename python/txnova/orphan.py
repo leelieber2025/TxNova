@@ -37,10 +37,38 @@ _PFAM_VER = re.compile(r"^(PF\d+)\.\d+$", re.IGNORECASE)
 
 TRACKS = {
     "mm39": {"phylop": "phyloP35way", "phastcons": "phastCons35way"},
-    "mm10": {"phylop": "phyloP60way", "phastcons": "phastCons60way"},
+    "mm10": {"phylop": "phyloP60wayAll", "phastcons": "phastCons60way"},
     "hg38": {"phylop": "phyloP100way", "phastcons": "phastCons100way"},
-    "hg19": {"phylop": "phyloP100way", "phastcons": "phastCons100way"},
+    "hg19": {"phylop": "phyloP100wayAll", "phastcons": "phastCons100way"},
 }
+
+_PERMANENT_ERROR_FRAGMENTS = (
+    "no ucsc conservation track",
+    "no exons",
+    "empty for ",
+    "exceeds esmfold public limit",
+    "no alphafold db model",
+    "http error 404",
+    "404: not found",
+)
+
+
+def is_transient_error(err: Any) -> bool:
+    """True when an error string looks like a retryable network/service failure
+    rather than a permanent data absence (e.g. unplaced contig, 404, length cap).
+    """
+    if err is None or (isinstance(err, float) and pd.isna(err)):
+        return False
+    text = str(err).strip()
+    if not text or text.lower() == "nan":
+        return False
+    parts = [p.strip() for p in text.split(";") if p.strip()]
+    for part in parts:
+        low = part.lower()
+        if not any(frag in low for frag in _PERMANENT_ERROR_FRAGMENTS):
+            return True
+    return False
+
 
 ORPHAN_COLUMNS = [
     "locus_id",
@@ -388,9 +416,22 @@ def annotate_orphans(
     genome = ucsc_genome(assembly)
     fetch_fn = fetch or fetch_track
     scan_fn = scan or hmmscan
+    cached: dict[str, dict[str, Any]] = {}
+    if dest.is_file() and dest.stat().st_size > 0:
+        try:
+            prev = pd.read_csv(dest, sep="\t")
+            if not prev.empty and "locus_id" in prev.columns:
+                for prev_rec in prev.to_dict(orient="records"):
+                    if not is_transient_error(prev_rec.get("error", "")):
+                        cached[str(prev_rec["locus_id"])] = prev_rec
+        except (OSError, pd.errors.EmptyDataError):
+            pass
     rows: list[dict] = []
     for rec in src.to_dict(orient="records"):
         locus = str(rec.get("locus_id") or "")
+        if locus in cached:
+            rows.append(cached[locus])
+            continue
         chrom = str(rec.get("chrom") or "")
         cons = score_conservation(
             chrom,

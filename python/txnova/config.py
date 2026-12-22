@@ -216,9 +216,7 @@ def apply_inferred_species(cfg: TxNovaConfig) -> TxNovaConfig:
                 f"species: {cfg.species} does not match the annotation GTF ({gtf_sp})"
             )
         if fai_sp and fai_sp != cfg.species:
-            raise TxNovaError(
-                f"species: {cfg.species} does not match FASTA .fai ({fai_asm})"
-            )
+            raise TxNovaError(f"species: {cfg.species} does not match FASTA .fai ({fai_asm})")
     else:
         # Only trust default GRCm39 assembly when the GTF file does not exist yet
         # (unit tests with stub paths); an existing uninformative GTF with no

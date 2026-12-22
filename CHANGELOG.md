@@ -4,18 +4,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [0.2.1] - 2026-12-21
 
-- Bridge junction filtering now checks every splice with one side inside the locus span `[start, end]` and the other at an annotated exon boundary of the nearest gene, so terminal extension drift and internal-exon bridges are both caught.
+- Bridge junction filtering now checks every splice with one side inside the locus span `[start, end]` and the other at any same-strand annotated exon boundary on the chromosome (not only the single nearest gene), so terminal extension drift, internal-exon bridges, and bridges across intervening genes are all caught.
 - `gap_mean_depth` masks exon intervals of other novel/residual loci in the gap, preventing neighboring novel loci from causing false-negative rejections.
-- Quantification counts all compatible fragments (unspliced exonic fragments plus spliced fragments matching the transcript's introns) for both single- and multi-exon transcripts, making TPM comparable across exon structures.
+- Quantification counts compatible exonic fragments (requiring aligned blocks to fall within exons up to a 5 bp overhang tolerance, plus matching introns for spliced reads) for both single- and multi-exon transcripts, making TPM comparable across exon structures while rejecting intronic/pre-mRNA reads.
 - Residual intron chaining lowers default `MAX_EXON_NT` from `20_000` to `2_000` (configurable via `filters.residual_max_exon_nt`) and requires continuous cohort read coverage across putative internal exons before merging.
-- Control-silent junction classification is now configurable via `filters.leak_max_control_support`, `filters.leak_max_control_ratio` (default `0.05`), and `filters.leak_max_control_cpm`, preventing a single stray control read from vetoing a strongly expressed treat-specific locus.
+- Control-silent junction classification is now configurable via `filters.leak_max_control_support`, `filters.leak_max_control_ratio` (default `0.05`), and `filters.leak_max_control_cpm`, and locus-level `cohort` is weighted by representative-chain junction support so weak minor junctions cannot veto strong treat-specific loci.
 - Fixed the Fickett TESTCODE C-content probability row in `coding.rs` to match CPAT 3.0.5 and incorporated `fickett_score` into Stage 1 gene ranking.
-- Tightened the transposon regex in `gene_score.py` with word boundaries and added a Pfam accession set (`_TE_PFAM_ACC`) to eliminate false penalties on non-TE domains.
-- Network/annotation errors in `gene_rank`, `fold`, `function`, and `orphan` are now recorded (including `function_error` in `gene_rank.tsv`), surfaced in `run.json` warnings, and no longer cached as successful stamps so reruns retry automatically.
-- Genome assembly is inferred and validated against `<fasta>.fai` `chr1` length (`GRCh38`, `GRCh37`, `GRCm39`, `GRCm38`), with UCSC conservation track support added for `hg19` and `mm10`.
+- Tightened the transposon regex in `gene_score.py` with word boundaries and added a Pfam accession set (`_TE_PFAM_ACC`, excluding cellularly shared families such as `PF00098` and `PF00692`) to eliminate false penalties on non-TE domains.
+- Network/annotation errors in `gene_rank`, `fold`, `function`, and `orphan` now distinguish transient failures from permanent data-absence errors, cache completed rows so reruns only retry failed rows, surface warnings in `run.json`, and include `function_error` in `gene_rank.tsv`.
+- Genome assembly is inferred and validated against `<fasta>.fai` `chr1` length (`GRCh38`, `GRCh37`, `GRCm39`, `GRCm38`), with verified UCSC conservation track names added for `hg19` (`phyloP100wayAll`) and `mm10` (`phyloP60wayAll`).
 - Terminal exon extension accumulates pooled cohort depth in streaming fashion (`O(loci)` memory instead of `O(loci × samples)`).
-- Available memory probing now respects Linux cgroup v2/v1 limits and Slurm memory environment variables in addition to `/proc/meminfo`.
-- `coding.fold` and `coding.orphan` now default to `false` (opt-in) to avoid uploading unpublished peptide sequences and coordinates to external public web services by default.
+- Available memory probing parses `/proc/self/cgroup` for cgroup v2/v1 paths, subtracts reclaimable file cache (`inactive_file`/`cache`), and subtracts process RSS from Slurm memory limits.
+- `coding.fold` and `coding.orphan` now default to `false` (including in `txnova init` templates) to avoid uploading unpublished peptide sequences and coordinates to external public web services by default.
 
 ## [0.2.0] - 2026-12-01
 

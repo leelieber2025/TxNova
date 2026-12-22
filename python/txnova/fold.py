@@ -431,10 +431,35 @@ def fold_peptides(
 
     taxon = taxon_for_species(species)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cached_rows: dict[str, dict] = {}
+    prev_table = out_dir / "structures.tsv"
+    if prev_table.is_file() and prev_table.stat().st_size > 0:
+        import pandas as pd
+
+        from txnova.orphan import is_transient_error
+
+        try:
+            prev_df = pd.read_csv(prev_table, sep="\t")
+            if not prev_df.empty and "locus_id" in prev_df.columns:
+                for prev_rec in prev_df.to_dict(orient="records"):
+                    if is_transient_error(prev_rec.get("error", "")):
+                        continue
+                    src_kind = str(prev_rec.get("source") or "")
+                    pdb_s = str(prev_rec.get("pdb") or "")
+                    if src_kind == "skipped" or (pdb_s and Path(pdb_s).is_file()):
+                        cached_rows[str(prev_rec["locus_id"])] = {
+                            k: ("" if (isinstance(v, float) and pd.isna(v)) else v)
+                            for k, v in prev_rec.items()
+                        }
+        except (OSError, pd.errors.EmptyDataError):
+            pass
     rows: list[dict] = []
 
     for locus, seq in peptides.items():
         if locus not in wanted or locus not in meta:
+            continue
+        if locus in cached_rows:
+            rows.append(cached_rows[locus])
             continue
         info = meta[locus]
         n_aa = len(seq)

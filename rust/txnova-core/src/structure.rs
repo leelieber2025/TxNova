@@ -7,10 +7,11 @@ use crate::gtf::{parse_gtf, write_tsv, Transcript};
 use crate::splice::splice_features;
 use crate::sys_mem;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 struct SampleIn {
@@ -55,7 +56,8 @@ struct LocusPrep {
     ns: [String; 4],
     na: [String; 4],
     gap: Option<(u64, u64)>,
-    gene_exons: Vec<(u64, u64)>,
+    ref_exon_starts: Arc<HashSet<u64>>,
+    ref_exon_ends: Arc<HashSet<u64>>,
     mask_intervals: Vec<(u64, u64)>,
 }
 
@@ -153,21 +155,51 @@ pub fn structure_scan(
     for g in &reference.genes {
         genes_by_chrom.entry(g.chrom.clone()).or_default().push(g);
     }
-    let mut exons_by_gene: HashMap<(String, String), Vec<(u64, u64)>> = HashMap::new();
-    let mut ref_gene_ids: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
+    // All annotated exon boundaries per (chrom, strand) and per chrom (any strand)
+    // so bridge checks catch splices to any annotated gene, even across an
+    // intervening gene.
+    let mut ref_starts_strand: HashMap<(String, char), HashSet<u64>> = HashMap::new();
+    let mut ref_ends_strand: HashMap<(String, char), HashSet<u64>> = HashMap::new();
+    let mut ref_starts_any: HashMap<String, HashSet<u64>> = HashMap::new();
+    let mut ref_ends_any: HashMap<String, HashSet<u64>> = HashMap::new();
+    let mut ref_gene_ids: HashSet<(String, String)> = HashSet::new();
     for g in &reference.genes {
         ref_gene_ids.insert((g.chrom.clone(), g.gene_id.clone()));
     }
     for rt in &reference.transcripts {
         ref_gene_ids.insert((rt.chrom.clone(), rt.gene_id.clone()));
-        let slot = exons_by_gene
-            .entry((rt.chrom.clone(), rt.gene_id.clone()))
+        let ss = ref_starts_strand
+            .entry((rt.chrom.clone(), rt.strand))
             .or_default();
+        let es = ref_ends_strand
+            .entry((rt.chrom.clone(), rt.strand))
+            .or_default();
+        let sa = ref_starts_any.entry(rt.chrom.clone()).or_default();
+        let ea = ref_ends_any.entry(rt.chrom.clone()).or_default();
         for e in &rt.exons {
-            slot.push((e.start, e.end));
+            ss.insert(e.start);
+            es.insert(e.end);
+            sa.insert(e.start);
+            ea.insert(e.end);
         }
     }
+    let ref_starts_strand: HashMap<(String, char), Arc<HashSet<u64>>> = ref_starts_strand
+        .into_iter()
+        .map(|(k, v)| (k, Arc::new(v)))
+        .collect();
+    let ref_ends_strand: HashMap<(String, char), Arc<HashSet<u64>>> = ref_ends_strand
+        .into_iter()
+        .map(|(k, v)| (k, Arc::new(v)))
+        .collect();
+    let ref_starts_any: HashMap<String, Arc<HashSet<u64>>> = ref_starts_any
+        .into_iter()
+        .map(|(k, v)| (k, Arc::new(v)))
+        .collect();
+    let ref_ends_any: HashMap<String, Arc<HashSet<u64>>> = ref_ends_any
+        .into_iter()
+        .map(|(k, v)| (k, Arc::new(v)))
+        .collect();
+    let empty_set: Arc<HashSet<u64>> = Arc::new(HashSet::new());
     // Novel/residual exons per chromosome (excluded from gap_mean of other loci).
     let mut novel_exons_by_chrom: HashMap<String, Vec<(String, char, u64, u64)>> = HashMap::new();
     for mt in &merged.transcripts {
@@ -220,16 +252,29 @@ pub fn structure_scan(
         let gap = nearest_for_gap
             .as_ref()
             .and_then(|(_, _, _, _, gs, ge)| open_gap(t.start(), t.end(), *gs, *ge));
-        let mut gene_exons: Vec<(u64, u64)> = nearest_for_gap
-            .as_ref()
-            .and_then(|(gid, _, _, _, _, _)| exons_by_gene.get(&(t.chrom.clone(), gid.clone())))
-            .cloned()
-            .unwrap_or_default();
-        if gene_exons.is_empty() {
-            if let Some((_, _, _, _, gs, ge)) = nearest_for_gap.as_ref() {
-                gene_exons.push((*gs, *ge));
-            }
-        }
+        let (ref_exon_starts, ref_exon_ends) = if uns_t {
+            (
+                ref_starts_any
+                    .get(&t.chrom)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&empty_set)),
+                ref_ends_any
+                    .get(&t.chrom)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&empty_set)),
+            )
+        } else {
+            (
+                ref_starts_strand
+                    .get(&(t.chrom.clone(), t.strand))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&empty_set)),
+                ref_ends_strand
+                    .get(&(t.chrom.clone(), t.strand))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&empty_set)),
+            )
+        };
         let mut mask_intervals: Vec<(u64, u64)> = Vec::new();
         if let Some((g0, g1)) = gap {
             let chrom_novel = novel_exons_by_chrom
@@ -259,7 +304,8 @@ pub fn structure_scan(
             ns: fmt_near(&near_same),
             na: fmt_near(&near_any),
             gap,
-            gene_exons,
+            ref_exon_starts,
+            ref_exon_ends,
             mask_intervals,
         });
     }
@@ -356,7 +402,8 @@ fn scan_one_sample(
             &p.t.chrom,
             &p.t,
             p.gap,
-            &p.gene_exons,
+            &p.ref_exon_starts,
+            &p.ref_exon_ends,
             &p.mask_intervals,
             cfg.discontinuity_valley_bp,
             cfg.discontinuity_window_bp,

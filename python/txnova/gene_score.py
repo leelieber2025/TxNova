@@ -23,7 +23,7 @@ import pandas as pd
 from txnova.fold import parse_peptides_fa
 from txnova.logging import get_logger
 from txnova.naming import chrom_key
-from txnova.orphan import hmmscan, parse_exons, score_conservation, ucsc_genome
+from txnova.orphan import hmmscan, is_transient_error, parse_exons, score_conservation, ucsc_genome
 
 log = get_logger("txnova.gene_score")
 
@@ -55,16 +55,15 @@ _TE = re.compile(
     re.IGNORECASE,
 )
 # Canonical Pfam accessions for retroviral / transposable-element domains.
+# Excludes cellularly shared families such as PF00098 (zf-CCHC) and PF00692 (dUTPase).
 _TE_PFAM_ACC = frozenset(
     {
         "PF00075",  # RNase_H
         "PF00077",  # RVP (retroviral aspartyl protease)
         "PF00078",  # RVT_1
-        "PF00098",  # zf-CCHC (retroviral gag knuckle)
         "PF00552",  # Integrase_DNA
         "PF00607",  # Gag_p24
         "PF00665",  # rve (Integrase core domain)
-        "PF00692",  # dUTPase (retroviral)
         "PF00872",  # Transposase_mut
         "PF01609",  # DDE_Tnp_1
         "PF02093",  # Gag_p30
@@ -322,12 +321,16 @@ def _annotate_function(
     assembly: str,
     scan=None,
     fetch=None,
+    cached: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     genome = ucsc_genome(assembly)
     scan_fn = scan or hmmscan
     out: dict[str, dict[str, Any]] = {}
     for rec in recs:
         locus = str(rec.get("locus_id") or "")
+        if cached and locus in cached:
+            out[locus] = cached[locus]
+            continue
         if fetch is not None:
             cons = score_conservation(
                 str(rec.get("chrom") or ""),
@@ -414,12 +417,44 @@ def write_gene_rank(
         out.to_csv(dest, sep="\t", index=False)
         log.info("gene_rank: %s loci (no function pass)", len(out))
         return out
+    cached_fn: dict[str, dict[str, Any]] = {}
+    if dest.is_file() and dest.stat().st_size > 0:
+        try:
+            prev = pd.read_csv(dest, sep="\t")
+            if not prev.empty and "locus_id" in prev.columns and "n_pfam" in prev.columns:
+                for prev_rec in prev.to_dict(orient="records"):
+                    if pd.isna(prev_rec.get("n_pfam")):
+                        continue
+                    err_val = prev_rec.get("function_error", "")
+                    if not is_transient_error(err_val):
+                        lid = str(prev_rec["locus_id"])
+                        cached_fn[lid] = {
+                            "phylop_mean": _num(prev_rec.get("phylop_mean")),
+                            "phastcons_mean": _num(prev_rec.get("phastcons_mean")),
+                            "pfam_name": ""
+                            if pd.isna(prev_rec.get("pfam_name"))
+                            else str(prev_rec.get("pfam_name") or ""),
+                            "pfam_acc": ""
+                            if pd.isna(prev_rec.get("pfam_acc"))
+                            else str(prev_rec.get("pfam_acc") or ""),
+                            "pfam_evalue": ""
+                            if pd.isna(prev_rec.get("pfam_evalue"))
+                            else prev_rec.get("pfam_evalue"),
+                            "pfam_desc": ""
+                            if pd.isna(prev_rec.get("pfam_desc"))
+                            else str(prev_rec.get("pfam_desc") or ""),
+                            "n_pfam": _int(prev_rec.get("n_pfam"), 0),
+                            "function_error": "" if pd.isna(err_val) else str(err_val or ""),
+                        }
+        except (OSError, pd.errors.EmptyDataError):
+            pass
     fn = _annotate_function(
         head.to_dict(orient="records"),
         peptides,
         assembly=assembly,
         scan=scan,
         fetch=fetch,
+        cached=cached_fn or None,
     )
     for col in (
         "phylop_mean",

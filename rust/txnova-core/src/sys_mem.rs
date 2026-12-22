@@ -50,56 +50,169 @@ pub fn available_memory_bytes() -> Option<u64> {
     }
 }
 
-/// Read cgroup v2 (`memory.max` - `memory.current`) or cgroup v1
-/// (`memory.limit_in_bytes` - `memory.usage_in_bytes`) available memory.
-#[cfg(target_os = "linux")]
-fn cgroup_available_bytes() -> Option<u64> {
-    if let (Ok(max_s), Ok(cur_s)) = (
-        fs::read_to_string("/sys/fs/cgroup/memory.max"),
-        fs::read_to_string("/sys/fs/cgroup/memory.current"),
-    ) {
-        if let Some(avail) = parse_cgroup_v2_available(&max_s, &cur_s) {
-            return Some(avail);
+/// Parse `/proc/self/cgroup` to find the process's cgroup v2 relative path
+/// (`0::/path`) and cgroup v1 memory controller path (`N:memory:/path`).
+pub fn parse_proc_cgroup(text: &str) -> (Option<String>, Option<String>) {
+    let mut v2: Option<String> = None;
+    let mut v1_mem: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(hier) = parts.next() else { continue };
+        let Some(ctrl) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let path = path.trim();
+        if hier == "0" && ctrl.is_empty() {
+            v2 = Some(path.to_string());
+        } else if ctrl.split(',').any(|c| c == "memory") {
+            v1_mem = Some(path.to_string());
         }
     }
-    if let (Ok(lim_s), Ok(use_s)) = (
-        fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-        fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-    ) {
-        if let Some(avail) = parse_cgroup_v1_available(&lim_s, &use_s) {
-            return Some(avail);
+    (v2, v1_mem)
+}
+
+/// Read cgroup v2 (`memory.max` - effective `memory.current` excluding
+/// reclaimable page cache) or cgroup v1 (`memory.limit_in_bytes` - effective
+/// `memory.usage_in_bytes` excluding page cache) from the process's actual
+/// cgroup directory (falling back to the root cgroup).
+#[cfg(target_os = "linux")]
+fn cgroup_available_bytes() -> Option<u64> {
+    let (v2_rel, v1_rel) = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .map(|s| parse_proc_cgroup(&s))
+        .unwrap_or((None, None));
+
+    // Try cgroup v2: walk from process cgroup up to /sys/fs/cgroup
+    let mut v2_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(rel) = v2_rel {
+        let rel_clean = rel.trim_start_matches('/');
+        let mut p = std::path::PathBuf::from("/sys/fs/cgroup");
+        if !rel_clean.is_empty() {
+            p.push(rel_clean);
+        }
+        v2_dirs.push(p);
+    }
+    let root_v2 = std::path::PathBuf::from("/sys/fs/cgroup");
+    if !v2_dirs.contains(&root_v2) {
+        v2_dirs.push(root_v2);
+    }
+    let mut best: Option<u64> = None;
+    for dir in v2_dirs {
+        if let (Ok(max_s), Ok(cur_s)) = (
+            fs::read_to_string(dir.join("memory.max")),
+            fs::read_to_string(dir.join("memory.current")),
+        ) {
+            let stat_s = fs::read_to_string(dir.join("memory.stat")).ok();
+            if let Some(avail) = parse_cgroup_v2_available(&max_s, &cur_s, stat_s.as_deref()) {
+                best = Some(best.map_or(avail, |b| b.min(avail)));
+            }
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+
+    // Fallback to cgroup v1
+    let mut v1_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(rel) = v1_rel {
+        let rel_clean = rel.trim_start_matches('/');
+        let mut p = std::path::PathBuf::from("/sys/fs/cgroup/memory");
+        if !rel_clean.is_empty() {
+            p.push(rel_clean);
+        }
+        v1_dirs.push(p);
+    }
+    let root_v1 = std::path::PathBuf::from("/sys/fs/cgroup/memory");
+    if !v1_dirs.contains(&root_v1) {
+        v1_dirs.push(root_v1);
+    }
+    for dir in v1_dirs {
+        if let (Ok(lim_s), Ok(use_s)) = (
+            fs::read_to_string(dir.join("memory.limit_in_bytes")),
+            fs::read_to_string(dir.join("memory.usage_in_bytes")),
+        ) {
+            let stat_s = fs::read_to_string(dir.join("memory.stat")).ok();
+            if let Some(avail) = parse_cgroup_v1_available(&lim_s, &use_s, stat_s.as_deref()) {
+                best = Some(best.map_or(avail, |b| b.min(avail)));
+            }
+        }
+    }
+    best
+}
+
+fn stat_field(stat_text: &str, key: &str) -> Option<u64> {
+    for line in stat_text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(key) {
+            return parts.next().and_then(|v| v.parse::<u64>().ok());
         }
     }
     None
 }
 
-pub fn parse_cgroup_v2_available(max_text: &str, current_text: &str) -> Option<u64> {
+pub fn parse_cgroup_v2_available(
+    max_text: &str,
+    current_text: &str,
+    stat_text: Option<&str>,
+) -> Option<u64> {
     let max_s = max_text.trim();
     if max_s.is_empty() || max_s == "max" {
         return None;
     }
     let max_b: u64 = max_s.parse().ok()?;
     let cur_b: u64 = current_text.trim().parse().ok()?;
-    Some(max_b.saturating_sub(cur_b))
+    // Subtract reclaimable file page cache so scanning large BAMs does not
+    // falsely appear as OOM pressure.
+    let cache_b = stat_text
+        .and_then(|s| stat_field(s, "inactive_file").or_else(|| stat_field(s, "file")))
+        .unwrap_or(0);
+    let effective_used = cur_b.saturating_sub(cache_b);
+    Some(max_b.saturating_sub(effective_used))
 }
 
-pub fn parse_cgroup_v1_available(limit_text: &str, usage_text: &str) -> Option<u64> {
+pub fn parse_cgroup_v1_available(
+    limit_text: &str,
+    usage_text: &str,
+    stat_text: Option<&str>,
+) -> Option<u64> {
     let lim_b: u64 = limit_text.trim().parse().ok()?;
     // cgroup v1 uses a huge sentinel (~PAGE_ALIGN(LONG_MAX), > 1 EiB) for unlimited.
     if lim_b >= (1u64 << 60) {
         return None;
     }
     let use_b: u64 = usage_text.trim().parse().ok()?;
-    Some(lim_b.saturating_sub(use_b))
+    let cache_b = stat_text
+        .and_then(|s| stat_field(s, "total_inactive_file").or_else(|| stat_field(s, "total_cache")).or_else(|| stat_field(s, "cache")))
+        .unwrap_or(0);
+    let effective_used = use_b.saturating_sub(cache_b);
+    Some(lim_b.saturating_sub(effective_used))
+}
+
+#[cfg(target_os = "linux")]
+fn self_rss_bytes() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_proc_status_rss(&s))
+        .unwrap_or(0)
+}
+
+pub fn parse_proc_status_rss(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
 fn slurm_mem_bytes_from_env() -> Option<u64> {
-    parse_slurm_mem_bytes(
+    let limit = parse_slurm_mem_bytes(
         std::env::var("SLURM_MEM_PER_NODE").ok().as_deref(),
         std::env::var("SLURM_MEM_PER_CPU").ok().as_deref(),
         std::env::var("SLURM_CPUS_PER_TASK").ok().as_deref(),
-    )
+    )?;
+    Some(limit.saturating_sub(self_rss_bytes()))
 }
 
 pub fn parse_slurm_mem_bytes(
@@ -450,18 +563,38 @@ Cached:          1500000 kB
 
     #[test]
     fn cgroup_and_slurm_parsers() {
-        assert_eq!(parse_cgroup_v2_available("max\n", "100\n"), None);
+        assert_eq!(parse_cgroup_v2_available("max\n", "100\n", None), None);
         assert_eq!(
-            parse_cgroup_v2_available("8589934592\n", "2147483648\n"),
+            parse_cgroup_v2_available("8589934592\n", "2147483648\n", None),
+            Some(6 * GIB)
+        );
+        // File cache (inactive_file) is subtracted from memory.current.
+        assert_eq!(
+            parse_cgroup_v2_available(
+                "8589934592\n",
+                "6442450944\n",
+                Some("anon 2147483648\ninactive_file 4294967296\n"),
+            ),
             Some(6 * GIB)
         );
         assert_eq!(
-            parse_cgroup_v1_available("9223372036854771712\n", "1000\n"),
+            parse_cgroup_v1_available("9223372036854771712\n", "1000\n", None),
             None
         );
         assert_eq!(
-            parse_cgroup_v1_available("4294967296\n", "1073741824\n"),
+            parse_cgroup_v1_available(
+                "4294967296\n",
+                "3221225472\n",
+                Some("total_inactive_file 2147483648\n"),
+            ),
             Some(3 * GIB)
+        );
+        let (v2, v1) = parse_proc_cgroup("0::/system.slice/slurmstepd.scope/job_123\n");
+        assert_eq!(v2.as_deref(), Some("/system.slice/slurmstepd.scope/job_123"));
+        assert_eq!(v1, None);
+        assert_eq!(
+            parse_proc_status_rss("Name:\tpython\nVmRSS:\t   1048576 kB\n"),
+            Some(GIB)
         );
         assert_eq!(
             parse_slurm_mem_bytes(Some("8192"), None, None),

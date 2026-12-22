@@ -162,12 +162,13 @@ pip install -e ".[dev]"
 ## `coding.fold` / `coding.orphan` steps are slow or warn about network failures
 
 Both make outbound calls to public APIs (AlphaFold DB, ESMFold, UniProt,
-Foldseek, UCSC, EBI HMMER) and are on by default. They're fail-soft — a network error
-is recorded as a warning, not a fatal error — but on a slow connection or an
-offline cluster node they add real wall-clock time. Only the top 30
-gene-like loci are folded. Set `coding.fold: false`
-and/or `coding.orphan: false` in `config.yaml` to skip them. See
-[Configuration reference § coding](configuration.md#coding).
+Foldseek, UCSC, EBI HMMER) and are **off by default** (`false`) so unpublished
+peptide sequences and coordinates are never uploaded unless you opt in. When
+enabled, they are fail-soft — transient network errors are recorded as warnings
+and retried on the next run (only failed rows are re-queried), while permanent
+data-absence errors are not retried. Only the top 30 gene-like loci are folded.
+Leave `coding.fold: false` and `coding.orphan: false` in `config.yaml` for
+offline or private runs. See [Configuration reference § coding](configuration.md#coding).
 
 ## What does `threads: 0` actually do?
 

@@ -67,9 +67,41 @@ struct TxMeta {
     length: u64,
 }
 
+/// Maximum bases of a read's aligned blocks allowed outside a transcript's
+/// exons (tolerates minor terminal overhang while rejecting intronic/pre-mRNA
+/// reads that only touch an exon by a few bases).
+const EXON_OVERHANG_TOL: u64 = 5;
+
+fn outside_exon_bases(blocks: &[(u64, u64)], exons: &[(u64, u64)]) -> u64 {
+    let mut outside = 0u64;
+    for &(bs, be) in blocks {
+        if be < bs {
+            continue;
+        }
+        let block_len = be - bs + 1;
+        let mut covered = 0u64;
+        for &(es, ee) in exons {
+            if es > be {
+                break;
+            }
+            if ee < bs {
+                continue;
+            }
+            let lo = bs.max(es);
+            let hi = be.min(ee);
+            if hi >= lo {
+                covered += hi - lo + 1;
+            }
+        }
+        outside += block_len.saturating_sub(covered);
+    }
+    outside
+}
+
 fn compatible_hits(
     rec: &Record,
     idx: &HashMap<i32, &IvIndex<ExonHit>>,
+    tx_exons: &HashMap<(String, String), Vec<(u64, u64)>>,
     tid: i32,
     strandedness: &str,
 ) -> HashSet<(String, String, String)> {
@@ -77,21 +109,54 @@ fn compatible_hits(
         return HashSet::new();
     };
     let inf = inferred_strand(rec, strandedness);
-    let mut out = HashSet::new();
-    for (s, e) in aligned_blocks(rec) {
+    let blocks = aligned_blocks(rec);
+    if blocks.is_empty() {
+        return HashSet::new();
+    }
+    let mut cands = HashSet::new();
+    for &(s, e) in &blocks {
         for hit in ix.overlapping(s, e) {
             let ok = match inf {
                 None => true,
                 Some(st) => st == hit.data.strand || hit.data.strand == '.',
             };
             if ok {
-                out.insert((
+                cands.insert((
                     hit.data.chrom.clone(),
                     hit.data.gene_id.clone(),
                     hit.data.transcript_id.clone(),
                 ));
             }
         }
+    }
+    let mut out = HashSet::new();
+    for (chrom, gid, tid_s) in cands {
+        if let Some(exons) = tx_exons.get(&(chrom.clone(), tid_s.clone())) {
+            if outside_exon_bases(&blocks, exons) <= EXON_OVERHANG_TOL {
+                out.insert((chrom, gid, tid_s));
+            }
+        }
+    }
+    out
+}
+
+fn tx_exon_spans(transcripts: &[Transcript]) -> HashMap<(String, String), Vec<(u64, u64)>> {
+    let mut out: HashMap<(String, String), Vec<(u64, u64)>> = HashMap::new();
+    for t in transcripts {
+        let mut ex: Vec<(u64, u64)> = t.exons.iter().map(|e| (e.start, e.end)).collect();
+        ex.sort_unstable();
+        // Merge overlapping/adjacent exons so covered bases are never double-counted.
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ex.len());
+        for (s, e) in ex {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        out.insert((t.chrom.clone(), t.transcript_id.clone()), merged);
     }
     out
 }
@@ -205,6 +270,7 @@ fn quantify_one_sample(
     sample: &SampleIn,
     cfg: &QuantCfg,
     by_chrom: &HashMap<String, IvIndex<ExonHit>>,
+    tx_exons_ix: &HashMap<(String, String), Vec<(u64, u64)>>,
     tx_introns_ix: &HashMap<(String, String), HashSet<(u64, u64)>>,
 ) -> Result<QuantResult> {
     let mut reader = bam::open_sequential(Path::new(&sample.bam))?;
@@ -231,8 +297,8 @@ fn quantify_one_sample(
             }
             let qn = rec.qname().to_vec();
             if let Some(mate) = pending.remove(&qn) {
-                let mut hits = compatible_hits(&rec, &idx, rec.tid(), &cfg.strandedness);
-                hits.extend(compatible_hits(&mate, &idx, mate.tid(), &cfg.strandedness));
+                let mut hits = compatible_hits(&rec, &idx, tx_exons_ix, rec.tid(), &cfg.strandedness);
+                hits.extend(compatible_hits(&mate, &idx, tx_exons_ix, mate.tid(), &cfg.strandedness));
                 let mut ns = cigar_introns(&rec);
                 ns.extend(cigar_introns(&mate));
                 count_fragment(&hits, &ns, tx_introns_ix, &mut locus_c, &mut tx_c);
@@ -266,7 +332,7 @@ fn quantify_one_sample(
                 pending.insert(qn, rec);
             }
         } else {
-            let hits = compatible_hits(&rec, &idx, rec.tid(), &cfg.strandedness);
+            let hits = compatible_hits(&rec, &idx, tx_exons_ix, rec.tid(), &cfg.strandedness);
             let ns = cigar_introns(&rec);
             count_fragment(&hits, &ns, tx_introns_ix, &mut locus_c, &mut tx_c);
         }
@@ -320,9 +386,16 @@ pub fn quantify_gtf(
     let mut n_pending_drop_total = 0u64;
     if !samples.samples.is_empty() {
         let by_chrom = build_exon_index_by_chrom(&parsed.transcripts);
+        let tx_exons_ix = tx_exon_spans(&parsed.transcripts);
         let tx_introns_ix = tx_introns(&parsed.transcripts);
         let results = sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
-            quantify_one_sample(&samples.samples[si], &cfg, &by_chrom, &tx_introns_ix)
+            quantify_one_sample(
+                &samples.samples[si],
+                &cfg,
+                &by_chrom,
+                &tx_exons_ix,
+                &tx_introns_ix,
+            )
         })?;
         for (si, slot) in results.into_iter().enumerate() {
             let (locus_c, tx_c, drops) = slot;

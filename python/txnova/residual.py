@@ -640,10 +640,21 @@ def _members_have_labeled_groups(members: list[dict]) -> bool:
     return False
 
 
-def _cluster_cohort(members: list[dict], *, control_max: int, control_n: int) -> str:
-    labels = [str(m.get("cohort") or "") for m in members if str(m.get("cohort") or "")]
+def _cluster_cohort(chain: list[dict], *, control_max: int, control_n: int) -> str:
+    """Classify a clustered locus using its representative intron chain,
+    weighted by junction support so a weak minor junction cannot veto strong
+    treat-specific main junctions.
+    """
+    labels = [str(m.get("cohort") or "") for m in chain if str(m.get("cohort") or "")]
     if labels:
-        if any(c == "shared" for c in labels):
+        total_w = 0
+        shared_w = 0
+        for m in chain:
+            w = max(1, _member_int(m, "support_sum", "treat_sum"))
+            total_w += w
+            if str(m.get("cohort") or "") == "shared":
+                shared_w += w
+        if shared_w > 0 and (len(chain) == 1 or shared_w / max(1, total_w) >= 0.25):
             return "shared"
         if any(c == "silent" for c in labels):
             return "silent"
@@ -664,8 +675,9 @@ def _cluster_record(
         cap = contig_len.get(chrom) or contig_len.get(chrom_key(chrom))
     struct, n_exons, loc_s, loc_e = exon_structure(chain, contig_end=cap)
     nearest_name, nearest_d = _nearest_from_members(members)
-    control_max = max(_member_int(m, "control_max") for m in members)
-    control_n = max(_member_int(m, "control_n_detected") for m in members)
+    chain_src = chain or members
+    control_max = max(_member_int(m, "control_max") for m in chain_src)
+    control_n = max(_member_int(m, "control_n_detected") for m in chain_src)
     if control_n == 0 and control_max > 0:
         control_n = 1
     labeled = _members_have_labeled_groups(members)
@@ -675,7 +687,7 @@ def _cluster_record(
     else:
         treat_n = max(_member_int(m, "n_detected", "treat_n_detected") for m in members)
         treat_sum = int(sum(_member_int(m, "support_sum", "treat_sum") for m in members))
-    cohort = _cluster_cohort(members, control_max=control_max, control_n=control_n)
+    cohort = _cluster_cohort(chain_src, control_max=control_max, control_n=control_n)
     return {
         "residual_id": residual_id,
         "chrom": chrom,

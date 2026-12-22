@@ -109,7 +109,14 @@ def test_neighbor_residual_masked_in_gap_mean(tmp_path: Path) -> None:
     univ_no_nb.write_text(ref.read_text() + base_locus, encoding="utf-8")
     out1 = tmp_path / "s1.tsv"
     _core.structure_scan(
-        str(univ_no_nb), str(ref), "", str(reps), str(FIXTURES / "genome.fa"), samples, str(out1), cfg
+        str(univ_no_nb),
+        str(ref),
+        "",
+        str(reps),
+        str(FIXTURES / "genome.fa"),
+        samples,
+        str(out1),
+        cfg,
     )
     gm_unmasked = float(pd.read_csv(out1, sep="\t").iloc[0]["gap_mean_depth"])
     assert gm_unmasked > 0.0
@@ -119,7 +126,14 @@ def test_neighbor_residual_masked_in_gap_mean(tmp_path: Path) -> None:
     univ_with_nb.write_text(ref.read_text() + base_locus + neighbor, encoding="utf-8")
     out2 = tmp_path / "s2.tsv"
     _core.structure_scan(
-        str(univ_with_nb), str(ref), "", str(reps), str(FIXTURES / "genome.fa"), samples, str(out2), cfg
+        str(univ_with_nb),
+        str(ref),
+        "",
+        str(reps),
+        str(FIXTURES / "genome.fa"),
+        samples,
+        str(out2),
+        cfg,
     )
     gm_masked = float(pd.read_csv(out2, sep="\t").iloc[0]["gap_mean_depth"])
     assert gm_masked == 0.0
@@ -330,8 +344,10 @@ def test_assembly_inferred_and_validated_from_fai(tmp_path: Path) -> None:
         load_config(cfg_bad)
 
 
-def test_privacy_defaults_disable_network_uploads() -> None:
-    """Issue 12: fold and orphan default to False."""
+def test_privacy_defaults_disable_network_uploads(tmp_path: Path) -> None:
+    """Issue 12: fold and orphan default to False in config and txnova init template."""
+    from txnova.init_files import write_init_files
+
     cfg = TxNovaConfig.model_validate(
         {
             "genome": {"fasta": "/a.fa", "annotation": "/a.gtf"},
@@ -340,3 +356,237 @@ def test_privacy_defaults_disable_network_uploads() -> None:
     )
     assert cfg.coding.fold is False
     assert cfg.coding.orphan is False
+
+    init_cfg = tmp_path / "config.yaml"
+    init_samples = tmp_path / "samples.tsv"
+    write_init_files(init_cfg, init_samples)
+    loaded = load_config(init_cfg)
+    assert loaded.coding.fold is False
+    assert loaded.coding.orphan is False
+    assert loaded.filters.residual_max_exon_nt == 2000
+    assert loaded.filters.leak_max_control_ratio == 0.05
+
+
+def test_bridge_catches_splice_past_intervening_gene(tmp_path: Path) -> None:
+    """Bridge check inspects all same-strand annotated exons, not just the nearest gene."""
+    # RSDL.1 at 350..450; intervening gene G_MID at 460..480; true target G_FAR at 500..700.
+    # junc_bridge.bam splices 451..499 (450 -> 500), skipping G_MID.
+    ref = tmp_path / "ref.gtf"
+    ref.write_text(
+        'chr1\tX\ttranscript\t460\t480\t.\t+\t.\tgene_id "G_MID"; transcript_id "T_MID";\n'
+        'chr1\tX\texon\t460\t480\t.\t+\t.\tgene_id "G_MID"; transcript_id "T_MID";\n'
+        'chr1\tX\ttranscript\t500\t700\t.\t+\t.\tgene_id "G_FAR"; transcript_id "T_FAR";\n'
+        'chr1\tX\texon\t500\t700\t.\t+\t.\tgene_id "G_FAR"; transcript_id "T_FAR";\n',
+        encoding="utf-8",
+    )
+    univ = tmp_path / "univ.gtf"
+    univ.write_text(
+        ref.read_text()
+        + 'chr1\tX\ttranscript\t350\t450\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+        'chr1\tX\texon\t350\t400\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+        'chr1\tX\texon\t420\t450\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n',
+        encoding="utf-8",
+    )
+    reps = tmp_path / "reps.tsv"
+    reps.write_text("locus_id\ttranscript_id\nRSDL.1\tRSDL.1.1\n", encoding="utf-8")
+    samples = json.dumps(
+        {
+            "samples": [
+                {
+                    "sample_id": "t1",
+                    "bam": str(FIXTURES / "junc_bridge.bam"),
+                    "dup_flag_seen": False,
+                }
+            ]
+        }
+    )
+    out = tmp_path / "struct.tsv"
+    _core.structure_scan(
+        str(univ),
+        str(ref),
+        "",
+        str(reps),
+        str(FIXTURES / "genome.fa"),
+        samples,
+        str(out),
+        json.dumps({"strandedness": "unstranded", "min_mapq": 0, "skip_duplicate": "never"}),
+    )
+    df = pd.read_csv(out, sep="\t")
+    assert df.iloc[0]["nearest_gene_id"] == "G_MID"
+    assert int(df.iloc[0]["bridge_read_count"]) >= 1
+
+
+def test_minor_shared_junction_does_not_veto_main_silent_locus() -> None:
+    """Support-weighted representative chain prevents a weak junction from vetoing strong ones."""
+    from txnova.residual import cluster_leak
+
+    leak = pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "start": 1000,
+                "end": 1200,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "support_sum": 285,
+                "treat_sum": 285,
+                "treat_n_detected": 3,
+                "control_max": 0,
+                "control_n_detected": 0,
+                "cohort": "silent",
+                "nearest_distance_bp": 10000,
+                "nearest_gene_name": "Far",
+            },
+            {
+                "chrom": "chr1",
+                "start": 1350,
+                "end": 1550,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "support_sum": 284,
+                "treat_sum": 284,
+                "treat_n_detected": 3,
+                "control_max": 0,
+                "control_n_detected": 0,
+                "cohort": "silent",
+                "nearest_distance_bp": 10000,
+                "nearest_gene_name": "Far",
+            },
+            {
+                "chrom": "chr1",
+                "start": 1700,
+                "end": 1850,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "support_sum": 4,
+                "treat_sum": 3,
+                "treat_n_detected": 2,
+                "control_max": 1,
+                "control_n_detected": 1,
+                "cohort": "shared",
+                "nearest_distance_bp": 10000,
+                "nearest_gene_name": "Far",
+            },
+        ]
+    )
+    out, _ = cluster_leak(leak)
+    assert len(out) == 1
+    assert out.iloc[0]["cohort"] == "silent"
+
+
+def test_quantify_rejects_intronic_read_touching_exon_edge(tmp_path: Path) -> None:
+    """Unspliced read mostly outside an exon (>5 bp overhang) must not be counted."""
+    # quant_exon_hit.bam has a 50 bp read at 110..159. Exon only covers 100..115 (44 bp overhang).
+    mer = tmp_path / "m.gtf"
+    mer.write_text(
+        'chr1\tX\ttranscript\t100\t400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tX\texon\t100\t115\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tX\texon\t350\t400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n',
+        encoding="utf-8",
+    )
+    samples = json.dumps(
+        {
+            "samples": [
+                {
+                    "sample_id": "s1",
+                    "bam": str(FIXTURES / "quant_exon_hit.bam"),
+                    "dup_flag_seen": False,
+                }
+            ]
+        }
+    )
+    out = tmp_path / "q"
+    _core.quantify_gtf(str(mer), samples, str(out), '{"strandedness":"unstranded","min_mapq":0}')
+    loc = pd.read_csv(out / "locus_counts.tsv", sep="\t")
+    assert float(loc.iloc[0]["s1"]) == 0.0
+
+
+def test_cellular_pfam_not_penalized_and_ucsc_tracks_and_retry(tmp_path: Path) -> None:
+    """PF00098/PF00692 are not TE; mm10/hg19 tracks use *All; permanent errors don't retry."""
+    from txnova.orphan import TRACKS, is_transient_error
+
+    assert not _te_hit("zf-CCHC", "Zinc knuckle", acc="PF00098")
+    assert not _te_hit("dUTPase", "dUTPase", acc="PF00692")
+    assert TRACKS["mm10"]["phylop"] == "phyloP60wayAll"
+    assert TRACKS["hg19"]["phylop"] == "phyloP100wayAll"
+
+    assert not is_transient_error("")
+    assert not is_transient_error("phyloP chrUn:1-10: UCSC phyloP35way empty for chrUn:0-10")
+    assert not is_transient_error("no AlphaFold DB model for P12345")
+    assert is_transient_error("phyloP chr1:1-10: <urlopen error timed out>")
+
+    # Row-level retry in write_gene_rank: L_OK succeeds on run 1, L_FAIL fails transiently;
+    # on run 2 only L_FAIL is re-queried.
+    src = tmp_path / "u.tsv"
+    pd.DataFrame(
+        [
+            {
+                "locus_id": "L_OK",
+                "locus_coord": "chr1:1-400:+",
+                "chrom": "chr1",
+                "start": 1,
+                "end": 400,
+                "n_exons": 2,
+                "length_nt": 400,
+                "exon_structure": "1-200,300-400",
+                "nearest_gene_name": "X",
+                "nearest_distance_bp": 20000,
+                "treat_median_tpm": 5,
+                "control_max_tpm": 0,
+                "treat_n_detected": 3,
+                "junction_support": "10",
+                "longest_orf_aa": 90,
+                "orf_complete": True,
+                "coding_score": 0.5,
+                "coding_label": "coding",
+            },
+            {
+                "locus_id": "L_FAIL",
+                "locus_coord": "chr2:1-400:+",
+                "chrom": "chr2",
+                "start": 1,
+                "end": 400,
+                "n_exons": 2,
+                "length_nt": 400,
+                "exon_structure": "1-200,300-400",
+                "nearest_gene_name": "Y",
+                "nearest_distance_bp": 20000,
+                "treat_median_tpm": 5,
+                "control_max_tpm": 0,
+                "treat_n_detected": 3,
+                "junction_support": "10",
+                "longest_orf_aa": 90,
+                "orf_complete": True,
+                "coding_score": 0.5,
+                "coding_label": "coding",
+            },
+        ]
+    ).to_csv(src, sep="\t", index=False)
+    peps = tmp_path / "pep.fa"
+    peps.write_text(">L_OK|t|90\nM" + "A" * 89 + "\n>L_FAIL|t|90\nM" + "G" * 89 + "\n")
+    dest = tmp_path / "gene_rank.tsv"
+
+    called: list[str] = []
+    fail_second = [True]
+
+    def scan_fn(_seq: str, name: str = "q") -> list[dict]:
+        called.append(name)
+        if name == "L_FAIL" and fail_second[0]:
+            raise TimeoutError("timed out")
+        return []
+
+    def fetch_fn(*_a, **_k) -> list[dict]:
+        return [{"start": 0, "end": 1, "value": 0.2}]
+
+    write_gene_rank([src], dest, peptides_fa=peps, assembly="GRCm39", scan=scan_fn, fetch=fetch_fn)
+    assert set(called) == {"L_OK", "L_FAIL"}
+    assert _table_error_count(dest, "function_error") == 1
+
+    called.clear()
+    fail_second[0] = False
+    write_gene_rank([src], dest, peptides_fa=peps, assembly="GRCm39", scan=scan_fn, fetch=fetch_fn)
+    assert called == ["L_FAIL"]
+    assert _table_error_count(dest, "function_error") == 0

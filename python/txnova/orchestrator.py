@@ -684,7 +684,9 @@ def _run_discovery(
                 min_aa=cfg.coding.min_orf_aa,
                 only=fold_loci,
             )
-            n_fold_err = _table_error_count(fold_dir / "structures.tsv", "error", skip_source="skipped")
+            n_fold_err = _table_error_count(
+                fold_dir / "structures.tsv", "error", skip_source="skipped"
+            )
             if n_fold_err:
                 msg = (
                     f"fold had {n_fold_err} structure prediction error(s); "
@@ -786,6 +788,8 @@ def _run_discovery(
 
 
 def _table_error_count(path: Path, col: str, *, skip_source: str | None = None) -> int:
+    from txnova.orphan import is_transient_error
+
     if not path.is_file() or path.stat().st_size == 0:
         return 0
     try:
@@ -796,8 +800,7 @@ def _table_error_count(path: Path, col: str, *, skip_source: str | None = None) 
         return 0
     if skip_source is not None and "source" in df.columns:
         df = df.loc[df["source"].astype(str) != skip_source]
-    vals = df[col].dropna().astype(str).str.strip()
-    return int((vals.ne("") & vals.str.lower().ne("nan")).sum())
+    return int(sum(1 for v in df[col] if is_transient_error(v)))
 
 
 def _residual_degenerate(path: Path) -> int:

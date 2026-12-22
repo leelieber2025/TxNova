@@ -138,10 +138,12 @@ could supply a gene name (`named_overlap = none`).
 Junctions inside known gene bodies are omitted.
 
 **`residual.tsv`** clusters those junctions into locus hypotheses (shared
-splice site, or a 30–20 kb constitutive exon between adjacent introns),
-clips terminals off gene bodies, and writes them into `assembly/universe.gtf`.
-They then take the same quantify → structure → gates → DE path as annotated
-genes. `cohort` on each locus is `shared` if any member junction was in control.
+splice site, or a 30–2,000 nt constitutive exon between adjacent introns,
+configurable via `filters.residual_max_exon_nt` and requiring continuous cohort
+coverage), clips terminals off gene bodies, and writes them into
+`assembly/universe.gtf`. They then take the same quantify → structure → gates →
+DE path as annotated genes. `cohort` on each locus is determined from the
+representative intron chain weighted by junction support.
 
 Two distances are easy to mix up. The 200 nt harvest knife uses the
 **intron span** (same-strand; `annotation` union `naming_annotation`).

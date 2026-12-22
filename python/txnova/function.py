@@ -219,11 +219,29 @@ def annotate_structures(fold_dir: Path) -> pd.DataFrame:
         out = pd.DataFrame(columns=FUNCTION_COLUMNS)
         out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
         return out
+    cached_rows: dict[str, dict] = {}
+    prev_fn = fold_dir / "function.tsv"
+    if prev_fn.is_file() and prev_fn.stat().st_size > 0:
+        from txnova.orphan import is_transient_error
+
+        try:
+            prev_df = pd.read_csv(prev_fn, sep="\t")
+            if not prev_df.empty and "locus_id" in prev_df.columns:
+                for prev_rec in prev_df.to_dict(orient="records"):
+                    if not is_transient_error(prev_rec.get("error", "")):
+                        cached_rows[str(prev_rec["locus_id"])] = {
+                            k: _clean_val(v) for k, v in prev_rec.items()
+                        }
+        except (OSError, pd.errors.EmptyDataError):
+            pass
     rows: list[dict] = []
     for rec in src.to_dict(orient="records"):
         pdb_raw = str(_clean_val(rec.get("pdb")))
         pdb = Path(pdb_raw) if pdb_raw else Path()
         locus = str(_clean_val(rec.get("locus_id")))
+        if locus in cached_rows:
+            rows.append(cached_rows[locus])
+            continue
         acc = str(_clean_val(rec.get("uniprot")))
         if acc in {"", "nan", "NA"}:
             acc = ""

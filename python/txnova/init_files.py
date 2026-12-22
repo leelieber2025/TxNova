@@ -46,6 +46,10 @@ filters:
   treat_min_detected_replicates: 2
   treat_median_tpm: 0.5
   max_rmsk_frac: 0.1
+  residual_max_exon_nt: 2000
+  leak_max_control_support: 0
+  leak_max_control_ratio: 0.05
+  leak_max_control_cpm: null
 
 de:
   enabled: true
@@ -59,8 +63,8 @@ coding:
   hexamer_coding_min: 0.0
   hexamer_noncoding_max: 0.0
   hexamer_table: null      # null = packaged table for species (mouse or human)
-  fold: true               # AlphaFold DB if named; ESMFold if unnamed ORF
-  orphan: true             # named_overlap=none: UCSC phyloP/phastCons + HMMER/Pfam
+  fold: false              # opt-in: uploads peptide sequences to ESMFold / AlphaFold DB / Foldseek
+  orphan: false            # opt-in: sends coordinates to UCSC and uploads peptides to EBI HMMER
 """
 
 SAMPLES_TEMPLATE = """\
