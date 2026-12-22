@@ -50,6 +50,7 @@ filters:
   leak_max_control_support: 0
   leak_max_control_ratio: 0.05
   leak_max_control_cpm: null
+  leak_shared_min_weight: 0.25
 
 de:
   enabled: true

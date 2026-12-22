@@ -70,7 +70,7 @@ filter.
 | `candidates/residual.tsv` | Clustered harvest models | The residual catalog. Always written. |
 | `candidates/candidates.tsv` | Structure pass. With both groups: also control-silent and treat-detected (and DE if it ran) | Catalog without a contrast; treat-detected / control-silent **screen** with a contrast. |
 | `candidates/candidates.unnamed.tsv` | Structure pass, control max TPM at or above the gate | Interval also transcribed in control. Contrast only. |
-| `candidates/candidates.shared.tsv` | Structure pass, and a harvest junction is `cohort=shared` | The splice is used in both groups. Contrast only. Not a DE call. |
+| `candidates/candidates.shared.tsv` | Structure pass, and representative-chain `cohort=shared` support meets `filters.leak_shared_min_weight` (default `0.25`) | The splice is used in both groups. Contrast only. Not a DE call. |
 
 A locus can appear in unnamed and shared at once. It cannot appear in both
 the final table and unnamed (those two are split by the control TPM gate).

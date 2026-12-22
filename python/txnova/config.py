@@ -60,6 +60,7 @@ class FiltersConfig(_Strict):
     leak_max_control_support: int = Field(default=0, ge=0)
     leak_max_control_ratio: float | None = Field(default=0.05, ge=0.0, le=1.0)
     leak_max_control_cpm: float | None = Field(default=None, ge=0.0)
+    leak_shared_min_weight: float = Field(default=0.25, ge=0.0, le=1.0)
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 

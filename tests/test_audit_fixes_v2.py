@@ -590,3 +590,193 @@ def test_cellular_pfam_not_penalized_and_ucsc_tracks_and_retry(tmp_path: Path) -
     write_gene_rank([src], dest, peptides_fa=peps, assembly="GRCm39", scan=scan_fn, fetch=fetch_fn)
     assert called == ["L_FAIL"]
     assert _table_error_count(dest, "function_error") == 0
+
+
+def test_content_cache_survives_locus_id_renumbering_and_clears_on_force(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Renumbering RSDL.1/RSDL.2 across runs in the same output_dir must never mismatch
+    conservation, Pfam, or PDB results; clear_stamps (--force) wipes .net_cache.
+    """
+    from txnova import fold as fold_mod
+    from txnova.orphan import annotate_orphans
+    from txnova.stamps import clear_stamps
+
+    cache_dir = tmp_path / ".net_cache"
+    pep_a = "M" + "A" * 89
+    pep_b = "M" + "G" * 89
+
+    def _row(lid: str, start: int, end: int, exons: str) -> dict:
+        return {
+            "locus_id": lid,
+            "locus_coord": f"chr1:{start}-{end}:+",
+            "chrom": "chr1",
+            "start": start,
+            "end": end,
+            "strand": "+",
+            "n_exons": 2,
+            "length_nt": 300,
+            "exon_structure": exons,
+            "named_overlap": "none",
+            "nearest_gene_name": "X",
+            "nearest_distance_bp": 20000,
+            "treat_median_tpm": 5,
+            "control_max_tpm": 0,
+            "treat_n_detected": 3,
+            "junction_support": "10",
+            "longest_orf_aa": 90,
+            "orf_complete": True,
+            "coding_score": 0.5,
+            "coding_label": "coding",
+        }
+
+    def fetch_by_coord(_genome, _track, _chrom, start_0, end_0):
+        # Distinct phyloP per genomic coordinate: 100000 -> 1.0, 260000 -> 2.6
+        val = 1.0 if start_0 < 150000 else 2.6
+        return [{"start": start_0, "end": end_0, "value": val}]
+
+    def scan_by_seq(seq: str, name: str = "q"):
+        if seq == pep_a:
+            return [{"name": "DomA", "acc": "PF11111", "evalue": 1e-10, "score": 50, "desc": "A"}]
+        return [{"name": "DomB", "acc": "PF22222", "evalue": 1e-10, "score": 50, "desc": "B"}]
+
+    def fake_esmfold(seq: str, dest: Path) -> str:
+        tag = "PDB_A" if seq == pep_a else "PDB_B"
+        txt = f"REMARK {tag}\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 85.00\n"
+        dest.write_text(txt, encoding="utf-8")
+        return txt
+
+    monkeypatch.setattr(fold_mod, "predict_esmfold", fake_esmfold)
+
+    # Run 1: RSDL.1 is at 100000 (pep_a), RSDL.2 is at 260000 (pep_b)
+    cand = tmp_path / "candidates.tsv"
+    peps = tmp_path / "peptides.fa"
+    pd.DataFrame(
+        [
+            _row("RSDL.1", 100000, 100400, "100000-100150,100251-100400"),
+            _row("RSDL.2", 260000, 260400, "260000-260150,260251-260400"),
+        ]
+    ).to_csv(cand, sep="\t", index=False)
+    peps.write_text(f">RSDL.1|t|90\n{pep_a}\n>RSDL.2|t|90\n{pep_b}\n", encoding="utf-8")
+
+    rank1 = write_gene_rank(
+        [cand],
+        tmp_path / "gene_rank.tsv",
+        peptides_fa=peps,
+        assembly="GRCm39",
+        scan=scan_by_seq,
+        fetch=fetch_by_coord,
+        cache_dir=cache_dir,
+    )
+    orph1 = annotate_orphans(
+        [cand],
+        peps,
+        tmp_path / "orphan.tsv",
+        assembly="GRCm39",
+        fetch=fetch_by_coord,
+        scan=scan_by_seq,
+        cache_dir=cache_dir,
+    )
+    fold_mod.fold_peptides(
+        peps, [cand], tmp_path / "fold", species="mouse", min_aa=50, cache_dir=cache_dir
+    )
+    assert rank1.set_index("locus_id").loc["RSDL.1", "pfam_name"] == "DomA"
+    assert orph1.set_index("locus_id").loc["RSDL.1", "phylop_mean"] == pytest.approx(1.0)
+    assert "PDB_A" in (tmp_path / "fold" / "RSDL.1.pdb").read_text(encoding="utf-8")
+
+    # Run 2 (same output_dir, annotation updated -> IDs swapped!):
+    # Now RSDL.1 is at 260000 (pep_b) and RSDL.2 is at 100000 (pep_a).
+    # Even if fetch/scan/esmfold would fail if called, cache hits must match by content!
+    pd.DataFrame(
+        [
+            _row("RSDL.1", 260000, 260400, "260000-260150,260251-260400"),
+            _row("RSDL.2", 100000, 100400, "100000-100150,100251-100400"),
+        ]
+    ).to_csv(cand, sep="\t", index=False)
+    peps.write_text(f">RSDL.1|t|90\n{pep_b}\n>RSDL.2|t|90\n{pep_a}\n", encoding="utf-8")
+
+    def must_not_call(*_a, **_k):
+        raise AssertionError("should have hit content cache")
+
+    monkeypatch.setattr(fold_mod, "predict_esmfold", must_not_call)
+    rank2 = write_gene_rank(
+        [cand],
+        tmp_path / "gene_rank.tsv",
+        peptides_fa=peps,
+        assembly="GRCm39",
+        scan=must_not_call,
+        fetch=must_not_call,
+        cache_dir=cache_dir,
+    )
+    orph2 = annotate_orphans(
+        [cand],
+        peps,
+        tmp_path / "orphan.tsv",
+        assembly="GRCm39",
+        fetch=must_not_call,
+        scan=must_not_call,
+        cache_dir=cache_dir,
+    )
+    fold_mod.fold_peptides(
+        peps, [cand], tmp_path / "fold", species="mouse", min_aa=50, cache_dir=cache_dir
+    )
+    r2 = rank2.set_index("locus_id")
+    o2 = orph2.set_index("locus_id")
+    assert r2.loc["RSDL.1", "pfam_name"] == "DomB"
+    assert r2.loc["RSDL.2", "pfam_name"] == "DomA"
+    assert o2.loc["RSDL.1", "phylop_mean"] == pytest.approx(2.6)
+    assert o2.loc["RSDL.2", "phylop_mean"] == pytest.approx(1.0)
+    assert "PDB_B" in (tmp_path / "fold" / "RSDL.1.pdb").read_text(encoding="utf-8")
+    assert "PDB_A" in (tmp_path / "fold" / "RSDL.2.pdb").read_text(encoding="utf-8")
+
+    # --force calls clear_stamps, which must remove .net_cache
+    assert cache_dir.is_dir()
+    clear_stamps(tmp_path)
+    assert not cache_dir.exists()
+
+
+def test_leak_shared_min_weight_configurable() -> None:
+    """filters.leak_shared_min_weight controls the shared classification cutoff."""
+    from txnova.residual import cluster_leak
+
+    leak = pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "start": 1000,
+                "end": 1200,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "support_sum": 80,
+                "treat_sum": 80,
+                "treat_n_detected": 3,
+                "control_max": 0,
+                "control_n_detected": 0,
+                "cohort": "silent",
+                "nearest_distance_bp": 10000,
+                "nearest_gene_name": "Far",
+            },
+            {
+                "chrom": "chr1",
+                "start": 1350,
+                "end": 1550,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "support_sum": 20,
+                "treat_sum": 15,
+                "treat_n_detected": 2,
+                "control_max": 5,
+                "control_n_detected": 2,
+                "cohort": "shared",
+                "nearest_distance_bp": 10000,
+                "nearest_gene_name": "Far",
+            },
+        ]
+    )
+    # 20% shared weight: silent at 0.25, shared at 0.15
+    out_default, _ = cluster_leak(leak, shared_min_weight=0.25)
+    assert out_default.iloc[0]["cohort"] == "silent"
+    out_strict, _ = cluster_leak(leak, shared_min_weight=0.15)
+    assert out_strict.iloc[0]["cohort"] == "shared"

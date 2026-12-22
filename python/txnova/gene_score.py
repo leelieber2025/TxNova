@@ -23,6 +23,7 @@ import pandas as pd
 from txnova.fold import parse_peptides_fa
 from txnova.logging import get_logger
 from txnova.naming import chrom_key
+from txnova.net_cache import NET_CACHE_DIRNAME, NetCache, conservation_key, pfam_key
 from txnova.orphan import hmmscan, is_transient_error, parse_exons, score_conservation, ucsc_genome
 
 log = get_logger("txnova.gene_score")
@@ -321,38 +322,52 @@ def _annotate_function(
     assembly: str,
     scan=None,
     fetch=None,
-    cached: dict[str, dict[str, Any]] | None = None,
+    cache: NetCache | None = None,
 ) -> dict[str, dict[str, Any]]:
     genome = ucsc_genome(assembly)
     scan_fn = scan or hmmscan
     out: dict[str, dict[str, Any]] = {}
     for rec in recs:
         locus = str(rec.get("locus_id") or "")
-        if cached and locus in cached:
-            out[locus] = cached[locus]
-            continue
-        if fetch is not None:
-            cons = score_conservation(
-                str(rec.get("chrom") or ""),
-                parse_exons(rec.get("exon_structure")),
-                genome=genome,
-                fetch=fetch,
-            )
+        chrom = str(rec.get("chrom") or "")
+        exons = parse_exons(rec.get("exon_structure"))
+        ckey = conservation_key(genome, chrom, exons)
+        cached_cons = cache.get("conservation", ckey) if cache is not None else None
+        if cached_cons is not None:
+            cons = cached_cons
         else:
-            cons = score_conservation(
-                str(rec.get("chrom") or ""),
-                parse_exons(rec.get("exon_structure")),
-                genome=genome,
-            )
+            if fetch is not None:
+                cons = score_conservation(
+                    chrom,
+                    exons,
+                    genome=genome,
+                    fetch=fetch,
+                )
+            else:
+                cons = score_conservation(
+                    chrom,
+                    exons,
+                    genome=genome,
+                )
+            if cache is not None and not is_transient_error(cons.get("error", "")):
+                cache.put("conservation", ckey, cons)
         pep = peptides.get(locus, "")
         hits: list[dict] = []
         err = ""
         if pep:
-            try:
-                hits = list(scan_fn(pep, name=locus)[:5])
-            except Exception as e:
-                err = str(e)
-                log.warning("hmmscan failed for %s: %s", locus, e)
+            pkey = pfam_key(pep)
+            cached_pfam = cache.get("pfam", pkey) if cache is not None else None
+            if cached_pfam is not None:
+                hits = list(cached_pfam.get("hits") or [])[:5]
+                err = str(cached_pfam.get("error") or "")
+            else:
+                try:
+                    hits = list(scan_fn(pep, name=locus)[:5])
+                except Exception as e:
+                    err = str(e)
+                    log.warning("hmmscan failed for %s: %s", locus, e)
+                if cache is not None and not is_transient_error(err):
+                    cache.put("pfam", pkey, {"hits": hits, "error": err})
         top = hits[0] if hits else {}
         out[locus] = {
             "phylop_mean": cons.get("phylop_mean"),
@@ -377,6 +392,7 @@ def write_gene_rank(
     pool_n: int = FUNCTION_POOL,
     scan=None,
     fetch=None,
+    cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     src = _collect(tables)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -417,44 +433,14 @@ def write_gene_rank(
         out.to_csv(dest, sep="\t", index=False)
         log.info("gene_rank: %s loci (no function pass)", len(out))
         return out
-    cached_fn: dict[str, dict[str, Any]] = {}
-    if dest.is_file() and dest.stat().st_size > 0:
-        try:
-            prev = pd.read_csv(dest, sep="\t")
-            if not prev.empty and "locus_id" in prev.columns and "n_pfam" in prev.columns:
-                for prev_rec in prev.to_dict(orient="records"):
-                    if pd.isna(prev_rec.get("n_pfam")):
-                        continue
-                    err_val = prev_rec.get("function_error", "")
-                    if not is_transient_error(err_val):
-                        lid = str(prev_rec["locus_id"])
-                        cached_fn[lid] = {
-                            "phylop_mean": _num(prev_rec.get("phylop_mean")),
-                            "phastcons_mean": _num(prev_rec.get("phastcons_mean")),
-                            "pfam_name": ""
-                            if pd.isna(prev_rec.get("pfam_name"))
-                            else str(prev_rec.get("pfam_name") or ""),
-                            "pfam_acc": ""
-                            if pd.isna(prev_rec.get("pfam_acc"))
-                            else str(prev_rec.get("pfam_acc") or ""),
-                            "pfam_evalue": ""
-                            if pd.isna(prev_rec.get("pfam_evalue"))
-                            else prev_rec.get("pfam_evalue"),
-                            "pfam_desc": ""
-                            if pd.isna(prev_rec.get("pfam_desc"))
-                            else str(prev_rec.get("pfam_desc") or ""),
-                            "n_pfam": _int(prev_rec.get("n_pfam"), 0),
-                            "function_error": "" if pd.isna(err_val) else str(err_val or ""),
-                        }
-        except (OSError, pd.errors.EmptyDataError):
-            pass
+    cache = NetCache(cache_dir or (dest.parent / NET_CACHE_DIRNAME))
     fn = _annotate_function(
         head.to_dict(orient="records"),
         peptides,
         assembly=assembly,
         scan=scan,
         fetch=fetch,
-        cached=cached_fn or None,
+        cache=cache,
     )
     for col in (
         "phylop_mean",

@@ -305,6 +305,7 @@ def _run_discovery(
         "cfg": {
             "min_exon_nt": MIN_EXON_NT,
             "max_exon_nt": cfg.filters.residual_max_exon_nt,
+            "shared_min_weight": cfg.filters.leak_shared_min_weight,
             "min_terminal_nt": MIN_TERMINAL_NT,
             "max_terminal_nt": MAX_TERMINAL_NT,
             "terminal": "cohort_coverage",
@@ -339,6 +340,7 @@ def _run_discovery(
             require_unique_nh=cfg.quantify.require_unique_nh,
             fasta=cfg.genome.fasta,
             max_exon=cfg.filters.residual_max_exon_nt,
+            shared_min_weight=cfg.filters.leak_shared_min_weight,
         )
         write_stamp(stamps / "residual.json", residual_fp)
     else:
@@ -635,6 +637,7 @@ def _run_discovery(
             "orphan": cfg.coding.orphan,
         },
     }
+    net_cache_dir = out / ".net_cache"
     net_warnings: list[str] = []
     if not (stamp_matches(stamps / "gene_rank.json", rank_fp) and rank_path.is_file()):
         write_gene_rank(
@@ -642,6 +645,7 @@ def _run_discovery(
             rank_path,
             peptides_fa=rank_pep,
             assembly=cfg.genome.assembly,
+            cache_dir=net_cache_dir,
         )
         n_rank_err = _table_error_count(rank_path, "function_error")
         if n_rank_err:
@@ -683,6 +687,7 @@ def _run_discovery(
                 species=cfg.species,
                 min_aa=cfg.coding.min_orf_aa,
                 only=fold_loci,
+                cache_dir=net_cache_dir,
             )
             n_fold_err = _table_error_count(
                 fold_dir / "structures.tsv", "error", skip_source="skipped"
@@ -706,7 +711,7 @@ def _run_discovery(
         if not (
             stamp_matches(stamps / "function.json", fn_fp) and (fold_dir / "function.tsv").is_file()
         ):
-            annotate_structures(fold_dir)
+            annotate_structures(fold_dir, cache_dir=net_cache_dir)
             n_fn_err = _table_error_count(fold_dir / "function.tsv", "error")
             if n_fn_err:
                 msg = (
@@ -738,6 +743,7 @@ def _run_discovery(
                 assembly=cfg.genome.assembly,
                 min_orf_aa=cfg.coding.min_orf_aa,
                 only=fold_loci,
+                cache_dir=net_cache_dir,
             )
             n_orph_err = _table_error_count(orphan_path, "error")
             if n_orph_err:

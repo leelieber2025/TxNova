@@ -413,8 +413,12 @@ def fold_peptides(
     species: str,
     min_aa: int,
     only: Iterable[str] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict]:
     """Write PDB + HTML for listed ORFs. Network failures are recorded, not fatal."""
+    from txnova.net_cache import NET_CACHE_DIRNAME, NetCache, fold_key
+    from txnova.orphan import is_transient_error
+
     peptides = parse_peptides_fa(peptides_fa)
     meta: dict[str, dict] = {}
     for table in tables:
@@ -431,35 +435,11 @@ def fold_peptides(
 
     taxon = taxon_for_species(species)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cached_rows: dict[str, dict] = {}
-    prev_table = out_dir / "structures.tsv"
-    if prev_table.is_file() and prev_table.stat().st_size > 0:
-        import pandas as pd
-
-        from txnova.orphan import is_transient_error
-
-        try:
-            prev_df = pd.read_csv(prev_table, sep="\t")
-            if not prev_df.empty and "locus_id" in prev_df.columns:
-                for prev_rec in prev_df.to_dict(orient="records"):
-                    if is_transient_error(prev_rec.get("error", "")):
-                        continue
-                    src_kind = str(prev_rec.get("source") or "")
-                    pdb_s = str(prev_rec.get("pdb") or "")
-                    if src_kind == "skipped" or (pdb_s and Path(pdb_s).is_file()):
-                        cached_rows[str(prev_rec["locus_id"])] = {
-                            k: ("" if (isinstance(v, float) and pd.isna(v)) else v)
-                            for k, v in prev_rec.items()
-                        }
-        except (OSError, pd.errors.EmptyDataError):
-            pass
+    cache = NetCache(cache_dir or (out_dir / NET_CACHE_DIRNAME))
     rows: list[dict] = []
 
     for locus, seq in peptides.items():
         if locus not in wanted or locus not in meta:
-            continue
-        if locus in cached_rows:
-            rows.append(cached_rows[locus])
             continue
         info = meta[locus]
         n_aa = len(seq)
@@ -497,47 +477,60 @@ def fold_peptides(
         uniprot = ""
         err = ""
         pdb_text = ""
-        try:
-            if source == "alphafold":
-                uniprot = resolve_uniprot(gene, taxon) or ""
-                if not uniprot:
-                    source = "esmfold"
-                else:
-                    pdb_text = fetch_alphafold(uniprot, pdb_path)
-            if source == "esmfold":
-                if n_aa > ESMFOLD_MAX_AA:
-                    rows.append(
-                        {
-                            "locus_id": locus,
-                            "source": "skipped",
-                            "gene": gene,
-                            "uniprot": "",
-                            "n_aa": n_aa,
-                            "mean_plddt": "",
-                            "pdb": "",
-                            "html": "",
-                            "error": f"peptide {n_aa} aa exceeds ESMFold public limit {ESMFOLD_MAX_AA}",
-                        }
-                    )
-                    continue
-                pdb_text = predict_esmfold(seq, pdb_path)
-        except Exception as e:
-            err = str(e)
-            log.warning("structure failed for %s: %s", locus, e)
-            rows.append(
-                {
-                    "locus_id": locus,
-                    "source": source,
-                    "gene": gene,
-                    "uniprot": uniprot,
-                    "n_aa": n_aa,
-                    "mean_plddt": "",
-                    "pdb": "",
-                    "html": "",
-                    "error": err,
-                }
-            )
-            continue
+        fkey = fold_key(source, gene if source == "alphafold" else "", seq)
+        cached_entry = cache.get("fold", fkey)
+        cached_pdb = cache.get_pdb(fkey) if cached_entry is not None else None
+        if cached_entry is not None and cached_pdb is not None:
+            source = str(cached_entry.get("source") or source)
+            uniprot = str(cached_entry.get("uniprot") or "")
+            pdb_text = cached_pdb
+            _atomic_write_bytes(pdb_path, pdb_text.encode("utf-8"))
+        else:
+            try:
+                if source == "alphafold":
+                    uniprot = resolve_uniprot(gene, taxon) or ""
+                    if not uniprot:
+                        source = "esmfold"
+                    else:
+                        pdb_text = fetch_alphafold(uniprot, pdb_path)
+                if source == "esmfold":
+                    if n_aa > ESMFOLD_MAX_AA:
+                        rows.append(
+                            {
+                                "locus_id": locus,
+                                "source": "skipped",
+                                "gene": gene,
+                                "uniprot": "",
+                                "n_aa": n_aa,
+                                "mean_plddt": "",
+                                "pdb": "",
+                                "html": "",
+                                "error": f"peptide {n_aa} aa exceeds ESMFold public limit {ESMFOLD_MAX_AA}",
+                            }
+                        )
+                        continue
+                    pdb_text = predict_esmfold(seq, pdb_path)
+                cache.put_pdb(fkey, pdb_text)
+                cache.put("fold", fkey, {"source": source, "uniprot": uniprot, "error": ""})
+            except Exception as e:
+                err = str(e)
+                log.warning("structure failed for %s: %s", locus, e)
+                if not is_transient_error(err):
+                    cache.put("fold", fkey, {"source": source, "uniprot": uniprot, "error": err})
+                rows.append(
+                    {
+                        "locus_id": locus,
+                        "source": source,
+                        "gene": gene,
+                        "uniprot": uniprot,
+                        "n_aa": n_aa,
+                        "mean_plddt": "",
+                        "pdb": "",
+                        "html": "",
+                        "error": err,
+                    }
+                )
+                continue
 
         mean_p = mean_ca_b_factor(pdb_text)
         note = (

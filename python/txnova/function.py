@@ -203,7 +203,10 @@ def foldseek_search(pdb: Path, *, timeout_s: int = 180) -> list[dict]:
     return _parse_hits(payload)
 
 
-def annotate_structures(fold_dir: Path) -> pd.DataFrame:
+def annotate_structures(fold_dir: Path, *, cache_dir: Path | None = None) -> pd.DataFrame:
+    from txnova.net_cache import NET_CACHE_DIRNAME, NetCache, function_key
+    from txnova.orphan import is_transient_error
+
     table = fold_dir / "structures.tsv"
     if not table.is_file() or table.stat().st_size == 0:
         out = pd.DataFrame(columns=FUNCTION_COLUMNS)
@@ -219,42 +222,39 @@ def annotate_structures(fold_dir: Path) -> pd.DataFrame:
         out = pd.DataFrame(columns=FUNCTION_COLUMNS)
         out.to_csv(fold_dir / "function.tsv", sep="\t", index=False)
         return out
-    cached_rows: dict[str, dict] = {}
-    prev_fn = fold_dir / "function.tsv"
-    if prev_fn.is_file() and prev_fn.stat().st_size > 0:
-        from txnova.orphan import is_transient_error
-
-        try:
-            prev_df = pd.read_csv(prev_fn, sep="\t")
-            if not prev_df.empty and "locus_id" in prev_df.columns:
-                for prev_rec in prev_df.to_dict(orient="records"):
-                    if not is_transient_error(prev_rec.get("error", "")):
-                        cached_rows[str(prev_rec["locus_id"])] = {
-                            k: _clean_val(v) for k, v in prev_rec.items()
-                        }
-        except (OSError, pd.errors.EmptyDataError):
-            pass
+    cache = NetCache(cache_dir or (fold_dir / NET_CACHE_DIRNAME))
     rows: list[dict] = []
     for rec in src.to_dict(orient="records"):
         pdb_raw = str(_clean_val(rec.get("pdb")))
         pdb = Path(pdb_raw) if pdb_raw else Path()
         locus = str(_clean_val(rec.get("locus_id")))
-        if locus in cached_rows:
-            rows.append(cached_rows[locus])
-            continue
         acc = str(_clean_val(rec.get("uniprot")))
         if acc in {"", "nan", "NA"}:
             acc = ""
-        curated = uniprot_function(acc) if acc else ""
-        hits: list[dict] = []
-        err = ""
-        if pdb_raw and pdb.is_file():
-            try:
-                hits = foldseek_search(pdb)[:TOP_N]
-                log.info("%s Foldseek %s hits", locus, len(hits))
-            except Exception as e:
-                err = str(e)
-                log.warning("Foldseek failed for %s: %s", locus, e)
+        pdb_bytes = pdb.read_bytes() if (pdb_raw and pdb.is_file()) else b""
+        fn_key = function_key(acc, pdb_bytes)
+        cached_entry = cache.get("function", fn_key)
+        if cached_entry is not None:
+            curated = str(cached_entry.get("curated_function") or "")
+            hits = list(cached_entry.get("hits") or [])[:TOP_N]
+            err = str(cached_entry.get("error") or "")
+        else:
+            curated = uniprot_function(acc) if acc else ""
+            hits = []
+            err = ""
+            if pdb_bytes:
+                try:
+                    hits = foldseek_search(pdb)[:TOP_N]
+                    log.info("%s Foldseek %s hits", locus, len(hits))
+                except Exception as e:
+                    err = str(e)
+                    log.warning("Foldseek failed for %s: %s", locus, e)
+            if not is_transient_error(err):
+                cache.put(
+                    "function",
+                    fn_key,
+                    {"curated_function": curated, "hits": hits, "error": err},
+                )
         top = hits[0] if hits else {}
         rows.append(
             {

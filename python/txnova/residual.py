@@ -640,7 +640,18 @@ def _members_have_labeled_groups(members: list[dict]) -> bool:
     return False
 
 
-def _cluster_cohort(chain: list[dict], *, control_max: int, control_n: int) -> str:
+# Minimum fraction of representative-chain junction support that must be
+# `cohort=shared` to classify the clustered locus as shared.
+SHARED_MIN_WEIGHT = 0.25
+
+
+def _cluster_cohort(
+    chain: list[dict],
+    *,
+    control_max: int,
+    control_n: int,
+    shared_min_weight: float = SHARED_MIN_WEIGHT,
+) -> str:
     """Classify a clustered locus using its representative intron chain,
     weighted by junction support so a weak minor junction cannot veto strong
     treat-specific main junctions.
@@ -654,7 +665,7 @@ def _cluster_cohort(chain: list[dict], *, control_max: int, control_n: int) -> s
             total_w += w
             if str(m.get("cohort") or "") == "shared":
                 shared_w += w
-        if shared_w > 0 and (len(chain) == 1 or shared_w / max(1, total_w) >= 0.25):
+        if shared_w > 0 and (len(chain) == 1 or shared_w / max(1, total_w) >= shared_min_weight):
             return "shared"
         if any(c == "silent" for c in labels):
             return "silent"
@@ -666,7 +677,11 @@ def _cluster_cohort(chain: list[dict], *, control_max: int, control_n: int) -> s
 
 
 def _cluster_record(
-    members: list[dict], residual_id: str, contig_len: dict[str, int] | None = None
+    members: list[dict],
+    residual_id: str,
+    contig_len: dict[str, int] | None = None,
+    *,
+    shared_min_weight: float = SHARED_MIN_WEIGHT,
 ) -> dict:
     chain = representative_introns(members)
     chrom = str(members[0]["chrom"])
@@ -687,7 +702,12 @@ def _cluster_record(
     else:
         treat_n = max(_member_int(m, "n_detected", "treat_n_detected") for m in members)
         treat_sum = int(sum(_member_int(m, "support_sum", "treat_sum") for m in members))
-    cohort = _cluster_cohort(chain_src, control_max=control_max, control_n=control_n)
+    cohort = _cluster_cohort(
+        chain_src,
+        control_max=control_max,
+        control_n=control_n,
+        shared_min_weight=shared_min_weight,
+    )
     return {
         "residual_id": residual_id,
         "chrom": chrom,
@@ -771,6 +791,7 @@ def cluster_leak(
     genes: GeneBodies | None = None,
     contig_len: dict[str, int] | None = None,
     covered_exons: set[tuple[str, str, int, int]] | None = None,
+    shared_min_weight: float = SHARED_MIN_WEIGHT,
 ) -> tuple[pd.DataFrame, int]:
     src = select_junctions(leak, genes)
     if src.empty:
@@ -786,7 +807,9 @@ def cluster_leak(
     out_rows: list[dict] = []
     n_degenerate = 0
     for members in clusters:
-        rec = _cluster_record(members, "", contig_len=contig_len)
+        rec = _cluster_record(
+            members, "", contig_len=contig_len, shared_min_weight=shared_min_weight
+        )
         # Use the intron span; terminal flanks do not define proximity.
         if genes:
             span_s, span_e = _intron_span(members)
@@ -924,6 +947,7 @@ def write_residuals(
     require_unique_nh: bool = False,
     fasta: Path | None = None,
     max_exon: int = MAX_EXON_NT,
+    shared_min_weight: float = SHARED_MIN_WEIGHT,
 ) -> pd.DataFrame:
     if not leak_tsv.is_file() or leak_tsv.stat().st_size == 0:
         return _write_empty(dest)
@@ -961,6 +985,7 @@ def write_residuals(
         genes=genes or None,
         contig_len=contig_len or None,
         covered_exons=covered_exons,
+        shared_min_weight=shared_min_weight,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     if out.empty:

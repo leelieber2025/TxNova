@@ -80,6 +80,7 @@ DE and coding, which are separate stages).
 | `leak_max_control_support` | int ≥ 0 | `0` | Raw maximum control junction count still treated as control-silent. |
 | `leak_max_control_ratio` | float [0, 1] or `null` | `0.05` | Maximum `control_max_cpm / treat_mean_cpm` ratio still treated as control-silent (prevents a single stray control read from vetoing a strongly expressed treat-specific locus). Set `null` to disable ratio check. |
 | `leak_max_control_cpm` | float ≥ 0 or `null` | `null` | Optional CPM floor for control-silent junctions (set e.g. `0.5` to allow low-level background scaled by library depth). |
+| `leak_shared_min_weight` | float [0, 1] | `0.25` | Minimum fraction of representative-chain junction support that must be `cohort=shared` to classify a multi-junction residual locus as `shared` (moves it to `candidates.shared.tsv`). |
 
 If your final table is empty, `control_max_tpm` / `treat_detect_tpm` /
 `treat_median_tpm` / `discontinuity_*` are the first knobs to loosen — see

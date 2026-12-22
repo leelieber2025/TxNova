@@ -21,6 +21,7 @@ import pandas as pd
 from txnova import USER_AGENT
 from txnova.fold import parse_peptides_fa
 from txnova.logging import get_logger
+from txnova.net_cache import NET_CACHE_DIRNAME, NetCache, conservation_key, pfam_key
 
 log = get_logger("txnova.orphan")
 
@@ -391,6 +392,7 @@ def annotate_orphans(
     fetch: FetchFn | None = None,
     scan: ScanFn | None = None,
     only: Iterable[str] | None = None,
+    cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
     for p in tables:
@@ -416,39 +418,43 @@ def annotate_orphans(
     genome = ucsc_genome(assembly)
     fetch_fn = fetch or fetch_track
     scan_fn = scan or hmmscan
-    cached: dict[str, dict[str, Any]] = {}
-    if dest.is_file() and dest.stat().st_size > 0:
-        try:
-            prev = pd.read_csv(dest, sep="\t")
-            if not prev.empty and "locus_id" in prev.columns:
-                for prev_rec in prev.to_dict(orient="records"):
-                    if not is_transient_error(prev_rec.get("error", "")):
-                        cached[str(prev_rec["locus_id"])] = prev_rec
-        except (OSError, pd.errors.EmptyDataError):
-            pass
+    cache = NetCache(cache_dir or (dest.parent / NET_CACHE_DIRNAME))
     rows: list[dict] = []
     for rec in src.to_dict(orient="records"):
         locus = str(rec.get("locus_id") or "")
-        if locus in cached:
-            rows.append(cached[locus])
-            continue
         chrom = str(rec.get("chrom") or "")
-        cons = score_conservation(
-            chrom,
-            parse_exons(rec.get("exon_structure")),
-            genome=genome,
-            fetch=fetch_fn,
-        )
+        exons = parse_exons(rec.get("exon_structure"))
+        ckey = conservation_key(genome, chrom, exons)
+        cached_cons = cache.get("conservation", ckey)
+        if cached_cons is not None:
+            cons = cached_cons
+        else:
+            cons = score_conservation(
+                chrom,
+                exons,
+                genome=genome,
+                fetch=fetch_fn,
+            )
+            if not is_transient_error(cons.get("error", "")):
+                cache.put("conservation", ckey, cons)
         pep = peptides.get(locus, "")
         hits: list[dict] = []
         hmm_err = ""
         if pep:
-            try:
-                hits = list(scan_fn(pep, name=locus)[:TOP_N])
-                log.info("%s hmmscan %s hits", locus, len(hits))
-            except Exception as e:
-                hmm_err = str(e)
-                log.warning("hmmscan failed for %s: %s", locus, e)
+            pkey = pfam_key(pep)
+            cached_pfam = cache.get("pfam", pkey)
+            if cached_pfam is not None:
+                hits = list(cached_pfam.get("hits") or [])[:TOP_N]
+                hmm_err = str(cached_pfam.get("error") or "")
+            else:
+                try:
+                    hits = list(scan_fn(pep, name=locus)[:TOP_N])
+                    log.info("%s hmmscan %s hits", locus, len(hits))
+                except Exception as e:
+                    hmm_err = str(e)
+                    log.warning("hmmscan failed for %s: %s", locus, e)
+                if not is_transient_error(hmm_err):
+                    cache.put("pfam", pkey, {"hits": hits, "error": hmm_err})
         top = hits[0] if hits else {}
         err = "; ".join(x for x in (cons.get("error") or "", hmm_err) if x)
         rows.append(

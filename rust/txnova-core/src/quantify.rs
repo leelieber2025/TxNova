@@ -297,8 +297,12 @@ fn quantify_one_sample(
             }
             let qn = rec.qname().to_vec();
             if let Some(mate) = pending.remove(&qn) {
-                let mut hits = compatible_hits(&rec, &idx, tx_exons_ix, rec.tid(), &cfg.strandedness);
-                hits.extend(compatible_hits(&mate, &idx, tx_exons_ix, mate.tid(), &cfg.strandedness));
+                let hits1 = compatible_hits(&rec, &idx, tx_exons_ix, rec.tid(), &cfg.strandedness);
+                let hits2 = compatible_hits(&mate, &idx, tx_exons_ix, mate.tid(), &cfg.strandedness);
+                // Both mates must be exonic-compatible with the same transcript so
+                // an exon+intron pre-mRNA pair is not counted.
+                let hits: HashSet<(String, String, String)> =
+                    hits1.intersection(&hits2).cloned().collect();
                 let mut ns = cigar_introns(&rec);
                 ns.extend(cigar_introns(&mate));
                 count_fragment(&hits, &ns, tx_introns_ix, &mut locus_c, &mut tx_c);

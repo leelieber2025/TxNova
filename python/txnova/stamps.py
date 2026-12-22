@@ -90,6 +90,9 @@ def stamp_outputs(path: Path) -> dict[str, Any]:
 
 
 def clear_stamps(outdir: Path) -> None:
+    from txnova.net_cache import clear_net_cache
+
+    clear_net_cache(outdir)
     d = outdir / "stamps"
     if not d.is_dir():
         return

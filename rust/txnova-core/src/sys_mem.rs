@@ -70,10 +70,31 @@ pub fn parse_proc_cgroup(text: &str) -> (Option<String>, Option<String>) {
     (v2, v1_mem)
 }
 
+/// Build the list of cgroup directories from `root/rel` up through every
+/// intermediate parent directory to `root` inclusive.
+pub fn cgroup_ancestor_dirs(root: &std::path::Path, rel: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(r) = rel {
+        let clean = r.trim_start_matches('/');
+        if !clean.is_empty() {
+            let mut cur = root.join(clean);
+            while cur != root {
+                dirs.push(cur.clone());
+                match cur.parent() {
+                    Some(parent) => cur = parent.to_path_buf(),
+                    None => break,
+                }
+            }
+        }
+    }
+    dirs.push(root.to_path_buf());
+    dirs
+}
+
 /// Read cgroup v2 (`memory.max` - effective `memory.current` excluding
 /// reclaimable page cache) or cgroup v1 (`memory.limit_in_bytes` - effective
-/// `memory.usage_in_bytes` excluding page cache) from the process's actual
-/// cgroup directory (falling back to the root cgroup).
+/// `memory.usage_in_bytes` excluding page cache) walking every ancestor from
+/// the process's cgroup up to the root cgroup and taking the tightest limit.
 #[cfg(target_os = "linux")]
 fn cgroup_available_bytes() -> Option<u64> {
     let (v2_rel, v1_rel) = fs::read_to_string("/proc/self/cgroup")
@@ -81,20 +102,7 @@ fn cgroup_available_bytes() -> Option<u64> {
         .map(|s| parse_proc_cgroup(&s))
         .unwrap_or((None, None));
 
-    // Try cgroup v2: walk from process cgroup up to /sys/fs/cgroup
-    let mut v2_dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(rel) = v2_rel {
-        let rel_clean = rel.trim_start_matches('/');
-        let mut p = std::path::PathBuf::from("/sys/fs/cgroup");
-        if !rel_clean.is_empty() {
-            p.push(rel_clean);
-        }
-        v2_dirs.push(p);
-    }
-    let root_v2 = std::path::PathBuf::from("/sys/fs/cgroup");
-    if !v2_dirs.contains(&root_v2) {
-        v2_dirs.push(root_v2);
-    }
+    let v2_dirs = cgroup_ancestor_dirs(std::path::Path::new("/sys/fs/cgroup"), v2_rel.as_deref());
     let mut best: Option<u64> = None;
     for dir in v2_dirs {
         if let (Ok(max_s), Ok(cur_s)) = (
@@ -111,20 +119,10 @@ fn cgroup_available_bytes() -> Option<u64> {
         return best;
     }
 
-    // Fallback to cgroup v1
-    let mut v1_dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(rel) = v1_rel {
-        let rel_clean = rel.trim_start_matches('/');
-        let mut p = std::path::PathBuf::from("/sys/fs/cgroup/memory");
-        if !rel_clean.is_empty() {
-            p.push(rel_clean);
-        }
-        v1_dirs.push(p);
-    }
-    let root_v1 = std::path::PathBuf::from("/sys/fs/cgroup/memory");
-    if !v1_dirs.contains(&root_v1) {
-        v1_dirs.push(root_v1);
-    }
+    let v1_dirs = cgroup_ancestor_dirs(
+        std::path::Path::new("/sys/fs/cgroup/memory"),
+        v1_rel.as_deref(),
+    );
     for dir in v1_dirs {
         if let (Ok(lim_s), Ok(use_s)) = (
             fs::read_to_string(dir.join("memory.limit_in_bytes")),
@@ -589,9 +587,23 @@ Cached:          1500000 kB
             ),
             Some(3 * GIB)
         );
-        let (v2, v1) = parse_proc_cgroup("0::/system.slice/slurmstepd.scope/job_123\n");
-        assert_eq!(v2.as_deref(), Some("/system.slice/slurmstepd.scope/job_123"));
+        let (v2, v1) = parse_proc_cgroup("0::/system.slice/slurmstepd.scope/job_123/step_0\n");
+        assert_eq!(
+            v2.as_deref(),
+            Some("/system.slice/slurmstepd.scope/job_123/step_0")
+        );
         assert_eq!(v1, None);
+        let dirs = cgroup_ancestor_dirs(std::path::Path::new("/sys/fs/cgroup"), v2.as_deref());
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/sys/fs/cgroup/system.slice/slurmstepd.scope/job_123/step_0"),
+                std::path::PathBuf::from("/sys/fs/cgroup/system.slice/slurmstepd.scope/job_123"),
+                std::path::PathBuf::from("/sys/fs/cgroup/system.slice/slurmstepd.scope"),
+                std::path::PathBuf::from("/sys/fs/cgroup/system.slice"),
+                std::path::PathBuf::from("/sys/fs/cgroup"),
+            ]
+        );
         assert_eq!(
             parse_proc_status_rss("Name:\tpython\nVmRSS:\t   1048576 kB\n"),
             Some(GIB)
