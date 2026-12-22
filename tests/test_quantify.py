@@ -105,7 +105,7 @@ def test_bad_cfg_json_fails(tmp_path: Path) -> None:
         raise AssertionError("expected JSON parse to fail")
 
 
-def test_spliced_locus_requires_matching_n(tmp_path: Path) -> None:
+def test_spliced_locus_counts_unspliced_exonic_reads(tmp_path: Path) -> None:
     mer = _gtf(
         tmp_path / "m.gtf",
         'chr1\tX\ttranscript\t100\t400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
@@ -113,6 +113,19 @@ def test_spliced_locus_requires_matching_n(tmp_path: Path) -> None:
         'chr1\tX\texon\t350\t400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n',
     )
     out = _quant(tmp_path, mer, FIXTURES / "quant_exon_hit.bam")
+    loc = pd.read_csv(out / "locus_counts.tsv", sep="\t")
+    assert float(loc.iloc[0]["s1"]) == 1.0
+
+
+def test_spliced_read_with_foreign_intron_not_counted(tmp_path: Path) -> None:
+    # junc_bridge.bam has a spliced read with intron 451-499; transcript has intron 451-520.
+    mer = _gtf(
+        tmp_path / "m.gtf",
+        'chr1\tX\ttranscript\t400\t560\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tX\texon\t400\t450\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\tX\texon\t521\t560\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n',
+    )
+    out = _quant(tmp_path, mer, FIXTURES / "junc_bridge.bam")
     loc = pd.read_csv(out / "locus_counts.tsv", sep="\t")
     assert float(loc.iloc[0]["s1"]) == 0.0
 

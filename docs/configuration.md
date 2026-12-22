@@ -32,7 +32,7 @@ directory. A configured `genome.rmsk_bed` that is missing is a hard error.
 | `annotation` | path | — | Required. **This is the universe TxNova assembles against and classifies class `u` from.** Use a comprehensive annotation (e.g. GENCODE "comprehensive"), not a trimmed reference-package GTF — a thin annotation makes known genes look intergenic. |
 | `annotation_source` | string | `GENCODE` | Provenance metadata, printed in the report. |
 | `annotation_version` | string | `M39` | Provenance metadata, printed in the report. |
-| `assembly` | string | `GRCm39` | UCSC conservation (`GRCm39`/`mm39` or `GRCh38`/`hg38`). If omitted and the GTF is human, set to `GRCh38`. |
+| `assembly` | string | `GRCm39` | UCSC conservation (`GRCm39`/`mm39`, `GRCm38`/`mm10`, `GRCh38`/`hg38`, or `GRCh37`/`hg19`). When omitted, inferred from `<fasta>.fai` `chr1` length when available, else from the GTF species. Explicit values are validated against `<fasta>.fai`. |
 | `naming_annotation` | path or `null` | `null` | Optional **second** GTF. It names class-`u` loci that `annotation` left blank (`named_gene_name` / `named_overlap`), and residual harvest unions it with `annotation` for the 200 nt same-strand knife (intron span). It does not change class `u`. The 1 kb structure gate uses the run `annotation`. |
 | `rmsk_bed` | path or `null` | `null` | RepeatMasker BED (chrom start end name family). When set, `filters.max_rmsk_frac` is applied. Contig names are matched via `chrom_key` (`chr1` ≡ `1`). |
 
@@ -76,6 +76,10 @@ DE and coding, which are separate stages).
 | `treat_detect_tpm` | float ≥ 0 | `0.1` | Sample “detecting” the locus. Near the RNA-seq active/background floor. With a contrast, only treat samples count. |
 | `treat_min_detected_replicates` | int ≥ 1 | `2` | Contrast only. Treat samples that must clear `treat_detect_tpm` for a locus to enter the final table. Default 2 so a first 2-vs-2 run can fill `candidates.tsv`. Harvest recurrence stays $r_{min}=2$ on the whole cohort. Preflight fails if this exceeds `n_treat`. |
 | `treat_median_tpm` | float ≥ 0 | `0.5` | Contrast only. Treat median TPM. Half of the TPM 1 “on” line. |
+| `residual_max_exon_nt` | int ≥ 30 | `2000` | Maximum putative internal exon length (nt) when chaining adjacent residual introns (also requires continuous cohort coverage across the putative exon). |
+| `leak_max_control_support` | int ≥ 0 | `0` | Raw maximum control junction count still treated as control-silent. |
+| `leak_max_control_ratio` | float [0, 1] or `null` | `0.05` | Maximum `control_max_cpm / treat_mean_cpm` ratio still treated as control-silent (prevents a single stray control read from vetoing a strongly expressed treat-specific locus). Set `null` to disable ratio check. |
+| `leak_max_control_cpm` | float ≥ 0 or `null` | `null` | Optional CPM floor for control-silent junctions (set e.g. `0.5` to allow low-level background scaled by library depth). |
 
 If your final table is empty, `control_max_tpm` / `treat_detect_tpm` /
 `treat_median_tpm` / `discontinuity_*` are the first knobs to loosen — see
@@ -113,8 +117,8 @@ gate-(and DE-)passing loci. Runs after `filters` and `de`.
 | `hexamer_coding_min` | float | `0.0` | Hexamer log-likelihood above which a locus is called `coding_label = coding`. Published CPAT cutoffs do not apply. |
 | `hexamer_noncoding_max` | float | `0.0` | Score at or below which a locus is called `noncoding`. Between `hexamer_noncoding_max` and `hexamer_coding_min` is `ambiguous`. No ORF at `min_orf_aa` is `no_orf`. |
 | `hexamer_table` | path or `null` | `null` | `null` uses the packaged CPAT table for the resolved species (`Mouse_Hexamer.tsv` or `Human_Hexamer.tsv`). |
-| `fold` | bool | `true` | Build 3D models for the **top 30** gene-like loci — AlphaFold DB for named loci, ESMFold for unnamed ones — plus UniProt and Foldseek annotation. **Requires internet access.** Network failures are recorded as warnings, not fatal. |
-| `orphan` | bool | `true` | Same top 30 (and Stage 2 `gene_rank`): UCSC conservation (phyloP/phastCons) and EBI HMMER/Pfam. **Requires internet access.** Same fail-soft behavior. |
+| `fold` | bool | `false` | Build 3D models for the **top 30** gene-like loci — AlphaFold DB for named loci, ESMFold for unnamed ones — plus UniProt and Foldseek annotation. **Opt-in: enabling uploads unpublished peptide sequences and structures to external public web services (ESMFold, AlphaFold DB, Foldseek, UniProt).** Network failures are recorded as warnings and are not cached as successful stamps, so reruns will retry. |
+| `orphan` | bool | `false` | Same top 30 (and Stage 2 `gene_rank`): UCSC conservation (phyloP/phastCons) and EBI HMMER/Pfam. **Opt-in: enabling sends exon coordinates to UCSC and uploads peptide sequences to EBI HMMER.** Network failures are recorded as warnings and are not cached as successful stamps. |
 
 See [Installation § network access](installation.md#optional-network-access-for-structure-and-conservation)
 if you need to disable `fold`/`orphan` for an offline run.

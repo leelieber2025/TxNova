@@ -39,7 +39,6 @@ from txnova.provenance import build_run_json, write_run_json
 from txnova.report import render_html, render_report, write_report
 from txnova.residual import (
     CLOSE_SAME_STRAND_NT,
-    MAX_EXON_NT,
     MAX_TERMINAL_NT,
     MIN_EXON_NT,
     MIN_INTRON_NT,
@@ -259,7 +258,9 @@ def _run_discovery(
             "library_layout": cfg.quantify.library_layout,
             "min_samples": 2,
             "min_support": 2,
-            "max_control_support": 0,
+            "max_control_support": cfg.filters.leak_max_control_support,
+            "max_control_ratio": cfg.filters.leak_max_control_ratio,
+            "max_control_cpm": cfg.filters.leak_max_control_cpm,
             "cohorts": ["silent", "shared", "cohort"],
         },
     }
@@ -273,7 +274,9 @@ def _run_discovery(
             "threads": cfg.threads,
             "min_samples": 2,
             "min_support": 2,
-            "max_control_support": 0,
+            "max_control_support": cfg.filters.leak_max_control_support,
+            "max_control_ratio": cfg.filters.leak_max_control_ratio,
+            "max_control_cpm": cfg.filters.leak_max_control_cpm,
             "fasta": str(cfg.genome.fasta),
         }
         leak_out = core.leak_scan(
@@ -301,10 +304,11 @@ def _run_discovery(
         "inputs": path_fingerprint([leak_path, *residual_gtfs, fai_path]),
         "cfg": {
             "min_exon_nt": MIN_EXON_NT,
-            "max_exon_nt": MAX_EXON_NT,
+            "max_exon_nt": cfg.filters.residual_max_exon_nt,
             "min_terminal_nt": MIN_TERMINAL_NT,
             "max_terminal_nt": MAX_TERMINAL_NT,
             "terminal": "cohort_coverage",
+            "internal_exon_coverage": True,
             "either_strand_gene_body": True,
             "close_same_strand_nt": CLOSE_SAME_STRAND_NT,
             "min_intron_nt": MIN_INTRON_NT,
@@ -334,6 +338,7 @@ def _run_discovery(
             skip_duplicate=cfg.quantify.skip_duplicate,
             require_unique_nh=cfg.quantify.require_unique_nh,
             fasta=cfg.genome.fasta,
+            max_exon=cfg.filters.residual_max_exon_nt,
         )
         write_stamp(stamps / "residual.json", residual_fp)
     else:
@@ -630,6 +635,7 @@ def _run_discovery(
             "orphan": cfg.coding.orphan,
         },
     }
+    net_warnings: list[str] = []
     if not (stamp_matches(stamps / "gene_rank.json", rank_fp) and rank_path.is_file()):
         write_gene_rank(
             [unnamed_path, cand_path],
@@ -637,7 +643,16 @@ def _run_discovery(
             peptides_fa=rank_pep,
             assembly=cfg.genome.assembly,
         )
-        write_stamp(stamps / "gene_rank.json", rank_fp)
+        n_rank_err = _table_error_count(rank_path, "function_error")
+        if n_rank_err:
+            msg = (
+                f"gene_rank had {n_rank_err} network/annotation error(s); "
+                "stamp not cached so the next run will retry"
+            )
+            log.warning(msg)
+            net_warnings.append(msg)
+        else:
+            write_stamp(stamps / "gene_rank.json", rank_fp)
     else:
         log.info("stamp hit gene_rank")
     fold_loci = top_rank_ids(rank_path, REPORT_N)
@@ -669,7 +684,16 @@ def _run_discovery(
                 min_aa=cfg.coding.min_orf_aa,
                 only=fold_loci,
             )
-            write_stamp(stamps / "fold.json", fold_fp)
+            n_fold_err = _table_error_count(fold_dir / "structures.tsv", "error", skip_source="skipped")
+            if n_fold_err:
+                msg = (
+                    f"fold had {n_fold_err} structure prediction error(s); "
+                    "stamp not cached so the next run will retry"
+                )
+                log.warning(msg)
+                net_warnings.append(msg)
+            else:
+                write_stamp(stamps / "fold.json", fold_fp)
         else:
             log.info("stamp hit fold")
         fn_fp = {
@@ -681,7 +705,16 @@ def _run_discovery(
             stamp_matches(stamps / "function.json", fn_fp) and (fold_dir / "function.tsv").is_file()
         ):
             annotate_structures(fold_dir)
-            write_stamp(stamps / "function.json", fn_fp)
+            n_fn_err = _table_error_count(fold_dir / "function.tsv", "error")
+            if n_fn_err:
+                msg = (
+                    f"function had {n_fn_err} Foldseek/UniProt error(s); "
+                    "stamp not cached so the next run will retry"
+                )
+                log.warning(msg)
+                net_warnings.append(msg)
+            else:
+                write_stamp(stamps / "function.json", fn_fp)
         else:
             log.info("stamp hit function")
     if cfg.coding.enabled and cfg.coding.orphan:
@@ -704,7 +737,16 @@ def _run_discovery(
                 min_orf_aa=cfg.coding.min_orf_aa,
                 only=fold_loci,
             )
-            write_stamp(stamps / "orphan.json", orphan_fp)
+            n_orph_err = _table_error_count(orphan_path, "error")
+            if n_orph_err:
+                msg = (
+                    f"orphan had {n_orph_err} UCSC/HMMER error(s); "
+                    "stamp not cached so the next run will retry"
+                )
+                log.warning(msg)
+                net_warnings.append(msg)
+            else:
+                write_stamp(stamps / "orphan.json", orphan_fp)
         else:
             log.info("stamp hit orphan")
 
@@ -717,7 +759,7 @@ def _run_discovery(
     n_tx, n_u = _class_metrics(class_tsv)
     n_struct_err = n_structure_error_loci(struct_tsv)
     n_deg = _residual_degenerate(cand_dir / RESIDUAL_STATS)
-    warnings: list[str] = []
+    warnings: list[str] = list(net_warnings)
     if dropped_fragments:
         msg = f"quantify dropped {dropped_fragments} unpaired PE first-mates (not counted)"
         log.warning(msg)
@@ -741,6 +783,21 @@ def _run_discovery(
         "dropped_fragments": dropped_fragments,
         "warnings": warnings,
     }
+
+
+def _table_error_count(path: Path, col: str, *, skip_source: str | None = None) -> int:
+    if not path.is_file() or path.stat().st_size == 0:
+        return 0
+    try:
+        df = pd.read_csv(path, sep="\t")
+    except (OSError, pd.errors.EmptyDataError):
+        return 0
+    if df.empty or col not in df.columns:
+        return 0
+    if skip_source is not None and "source" in df.columns:
+        df = df.loc[df["source"].astype(str) != skip_source]
+    vals = df[col].dropna().astype(str).str.strip()
+    return int((vals.ne("") & vals.str.lower().ne("nan")).sum())
 
 
 def _residual_degenerate(path: Path) -> int:

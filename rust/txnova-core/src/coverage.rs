@@ -135,29 +135,34 @@ pub fn transcript_introns(t: &Transcript) -> Vec<(u64, u64)> {
     out
 }
 
-/// True if a CIGAR `N` joins the novel terminal site facing `gap` to an
-/// exon boundary of the nearest gene.
-///
-/// Novel left of the gene: donor is the novel 3′ end (`N` starts at `gap.0`);
-/// acceptor is any nearest-gene exon start. Novel right: the mirror.
-fn is_bridge(
+/// True if a CIGAR `N` has one splice boundary inside the locus span
+/// `[t.start(), t.end()]` and the other boundary at an exon boundary of the
+/// nearest annotated gene. Does not depend on terminal exon coordinates, so
+/// terminal extension drift and internal-exon bridges are both caught.
+pub fn is_bridge(
     ns: &[(u64, u64)],
     t: &Transcript,
-    gap: (u64, u64),
     gene_exons: &[(u64, u64)],
 ) -> bool {
-    let (g0, g1) = gap;
-    if t.end().saturating_add(1) == g0 {
-        for &(es, _) in gene_exons {
-            let acc = es.saturating_sub(1);
-            if ns.iter().any(|&(s, e)| s == g0 && e == acc) {
+    if gene_exons.is_empty() || ns.is_empty() {
+        return false;
+    }
+    let t_start = t.start();
+    let t_end = t.end();
+    for &(s, e) in ns {
+        // Left-to-right: donor exon ends at s - 1 inside locus; acceptor exon starts at e + 1.
+        let don_base = s.saturating_sub(1);
+        if don_base >= t_start && don_base <= t_end {
+            let acc_exon_start = e.saturating_add(1);
+            if gene_exons.iter().any(|&(es, _)| es == acc_exon_start) {
                 return true;
             }
         }
-    } else if t.start() == g1.saturating_add(1) {
-        for &(_, ee) in gene_exons {
-            let don = ee.saturating_add(1);
-            if ns.iter().any(|&(s, e)| s == don && e == g1) {
+        // Right-to-left: acceptor exon starts at e + 1 inside locus; donor exon ends at s - 1.
+        let acc_base = e.saturating_add(1);
+        if acc_base >= t_start && acc_base <= t_end {
+            let don_exon_end = s.saturating_sub(1);
+            if gene_exons.iter().any(|&(_, ee)| ee == don_exon_end) {
                 return true;
             }
         }
@@ -208,6 +213,7 @@ pub fn scan_locus_sample(
     t: &Transcript,
     gap: Option<(u64, u64)>,
     gene_exons: &[(u64, u64)],
+    mask_intervals: &[(u64, u64)],
     valley_bp: u64,
     window_bp: u64,
     strandedness: &str,
@@ -285,10 +291,8 @@ pub fn scan_locus_sample(
                     junc_seen[i].insert(key.clone());
                 }
             }
-            if let Some(g) = gap {
-                if is_bridge(&ns, t, g, gene_exons) {
-                    bridge_seen.insert(key);
-                }
+            if is_bridge(&ns, t, gene_exons) {
+                bridge_seen.insert(key);
             }
         }
         for (s, e) in aligned_blocks(&rec) {
@@ -358,17 +362,43 @@ pub fn scan_locus_sample(
     };
 
     // Whole-gap mean: a 200 bp empty window next to a transcribed 3′
-    // extension is not an intergenic gap.
+    // extension is not an intergenic gap. Exons of other novel/residual loci
+    // in the gap are masked so neighbors do not cause false-negative rejection.
     let gap_mean = match scanned_gap {
         Some((g0, g1)) if g1 >= g0 => {
             let a = g0.max(fetch_start);
             let b = g1.min(fetch_end);
             if a > b {
                 None
-            } else {
+            } else if mask_intervals.is_empty() {
                 let s = (pref[(b - origin + 1) as usize] - pref[(a - origin) as usize]) as f64;
                 let n = (b - a + 1) as f64;
                 Some(s / n)
+            } else {
+                let gap_len = (b - a + 1) as usize;
+                let mut masked = vec![false; gap_len];
+                for &(ms, me) in mask_intervals {
+                    let lo = ms.max(a);
+                    let hi = me.min(b);
+                    if lo <= hi {
+                        for p in lo..=hi {
+                            masked[(p - a) as usize] = true;
+                        }
+                    }
+                }
+                let mut sum = 0u64;
+                let mut unmasked_n = 0u64;
+                for p in a..=b {
+                    if !masked[(p - a) as usize] {
+                        sum += depth[(p - origin) as usize] as u64;
+                        unmasked_n += 1;
+                    }
+                }
+                if unmasked_n == 0 {
+                    Some(0.0)
+                } else {
+                    Some(sum as f64 / unmasked_n as f64)
+                }
             }
         }
         _ => None,
@@ -431,5 +461,33 @@ mod tests {
             exons: vec![Exon { start: 10, end: 20 }, Exon { start: 21, end: 30 }],
         };
         assert!(transcript_introns(&t).is_empty());
+    }
+
+    #[test]
+    fn is_bridge_catches_extended_terminal_and_internal_exon() {
+        use super::is_bridge;
+        let t = Transcript {
+            chrom: "chr1".into(),
+            strand: '+',
+            gene_id: "RSDL.1".into(),
+            transcript_id: "RSDL.1.1".into(),
+            gene_name: "RSDL.1".into(),
+            // Terminal exon extended from 200 to 250 by a stray read.
+            exons: vec![
+                Exon { start: 100, end: 140 },
+                Exon { start: 180, end: 250 },
+            ],
+        };
+        let gene_exons = vec![(1000, 1200)];
+        // Original splice from 200 to 1000 (N = 201..999), even though t.end() is now 250.
+        assert!(is_bridge(&[(201, 999)], &t, &gene_exons));
+        // Internal exon splice from 140 to 1000 (N = 141..999).
+        assert!(is_bridge(&[(141, 999)], &t, &gene_exons));
+        // Unrelated internal junction does not bridge.
+        assert!(!is_bridge(&[(141, 179)], &t, &gene_exons));
+        // Mirror: novel right of gene.
+        let gene_left = vec![(10, 50)];
+        assert!(is_bridge(&[(51, 99)], &t, &gene_left));
+        assert!(is_bridge(&[(51, 179)], &t, &gene_left));
     }
 }

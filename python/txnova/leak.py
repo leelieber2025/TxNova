@@ -63,11 +63,17 @@ def write_shared(
         return pd.DataFrame()
     src = pd.concat(frames, ignore_index=True)
     src = src.drop_duplicates("locus_id", keep="first")
-    if res.empty or "residual_id" not in res.columns or "control_max" not in res.columns:
+    if res.empty or "residual_id" not in res.columns:
         _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
         return pd.DataFrame(columns=list(src.columns))
-    ctrl = pd.to_numeric(res["control_max"], errors="coerce").fillna(0)
-    shared_res = res.loc[ctrl > 0].copy()
+    if "cohort" in res.columns:
+        shared_res = res.loc[res["cohort"].astype(str) == "shared"].copy()
+    elif "control_max" in res.columns:
+        ctrl = pd.to_numeric(res["control_max"], errors="coerce").fillna(0)
+        shared_res = res.loc[ctrl > 0].copy()
+    else:
+        _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
+        return pd.DataFrame(columns=list(src.columns))
     if shared_res.empty:
         _write_if_changed(dest, "\t".join(src.columns.astype(str)) + "\n")
         return pd.DataFrame(columns=list(src.columns))

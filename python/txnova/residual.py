@@ -56,7 +56,7 @@ RESIDUAL_COLUMNS = [
 
 # Internal exon between two residual introns.
 MIN_EXON_NT = 30
-MAX_EXON_NT = 20_000
+MAX_EXON_NT = 2_000
 # Minimum terminal exon used when pooled coverage does not extend the splice.
 MIN_TERMINAL_NT = 30
 TERMINAL_FLANK_NT = MIN_TERMINAL_NT
@@ -272,6 +272,7 @@ def same_locus(
     min_exon: int = MIN_EXON_NT,
     max_exon: int = MAX_EXON_NT,
     genes: GeneBodies | None = None,
+    covered_exons: set[tuple[str, str, int, int]] | None = None,
 ) -> bool:
     if a["chrom"] != b["chrom"] or a["strand"] != b["strand"]:
         return False
@@ -289,6 +290,11 @@ def same_locus(
     # Do not join two intron groups across an annotated gene body.
     if genes is not None and gap_s <= gap_e:
         if overlaps_gene_body(str(a["chrom"]), gap_s, gap_e, genes):
+            return False
+    # When cohort BAM coverage is available, require continuous coverage across
+    # the putative internal exon before merging two independent splice sites.
+    if covered_exons is not None:
+        if (str(a["chrom"]), str(a["strand"]), gap_s, gap_e) not in covered_exons:
             return False
     return True
 
@@ -309,12 +315,89 @@ class _UF:
             self.p[rj] = ri
 
 
+def _candidate_internal_exons(
+    rows: list[dict],
+    *,
+    min_exon: int = MIN_EXON_NT,
+    max_exon: int = MAX_EXON_NT,
+    genes: GeneBodies | None = None,
+) -> list[tuple[str, str, int, int]]:
+    """Collect unique putative internal exons between non-overlapping introns."""
+    buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for i, r in enumerate(rows):
+        buckets[(str(r["chrom"]), str(r["strand"]))].append(i)
+    seen: set[tuple[str, str, int, int]] = set()
+    for (chrom, strand), idxs in buckets.items():
+        ordered = sorted(idxs, key=lambda i: (int(rows[i]["start"]), int(rows[i]["end"])))
+        for a_pos, ia in enumerate(ordered):
+            a_end = int(rows[ia]["end"])
+            limit = a_end + max_exon + 1
+            for ib in ordered[a_pos + 1 :]:
+                b_start = int(rows[ib]["start"])
+                if b_start > limit:
+                    break
+                if b_start <= a_end:
+                    continue
+                gap_s, gap_e = a_end + 1, b_start - 1
+                gap = gap_e - gap_s + 1
+                if not (min_exon <= gap <= max_exon):
+                    continue
+                if genes is not None and overlaps_gene_body(chrom, gap_s, gap_e, genes):
+                    continue
+                seen.add((chrom, strand, gap_s, gap_e))
+    return sorted(seen)
+
+
+def _check_covered_internal_exons(
+    cands: list[tuple[str, str, int, int]],
+    samples_json: str,
+    *,
+    min_mapq: int,
+    skip_duplicate: str,
+    require_unique_nh: bool = False,
+) -> set[tuple[str, str, int, int]]:
+    if not cands:
+        return set()
+    from txnova import _core  # type: ignore[attr-defined]
+
+    with tempfile.TemporaryDirectory(prefix="txnova_iexon_") as td:
+        tmp = Path(td)
+        in_tsv = tmp / "internal_exons.tsv"
+        out_tsv = tmp / "internal_exons.out.tsv"
+        lines = ["interval_id\tchrom\tstrand\tstart\tend"]
+        by_id: dict[str, tuple[str, str, int, int]] = {}
+        for i, (chrom, strand, s, e) in enumerate(cands):
+            iid = f"E{i}"
+            by_id[iid] = (chrom, strand, s, e)
+            lines.append(f"{iid}\t{chrom}\t{strand}\t{s}\t{e}")
+        in_tsv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cfg = {
+            "min_mapq": min_mapq,
+            "skip_duplicate": skip_duplicate,
+            "require_unique_nh": require_unique_nh,
+            "min_depth": MIN_TERMINAL_DEPTH,
+            "max_gap_nt": MAX_TERMINAL_GAP_NT,
+        }
+        _core.check_internal_exons(str(in_tsv), str(out_tsv), samples_json, json.dumps(cfg))
+        if not out_tsv.is_file() or out_tsv.stat().st_size == 0:
+            return set()
+        res = pd.read_csv(out_tsv, sep="\t")
+        covered: set[tuple[str, str, int, int]] = set()
+        for rec in res.to_dict(orient="records"):
+            if _true(rec.get("covered")):
+                key = by_id.get(str(rec.get("interval_id")))
+                if key is not None:
+                    covered.add(key)
+        return covered
+
+
 def cluster_junctions(
     rows: list[dict],
     *,
     min_exon: int = MIN_EXON_NT,
     max_exon: int = MAX_EXON_NT,
     genes: GeneBodies | None = None,
+    covered_exons: set[tuple[str, str, int, int]] | None = None,
 ) -> list[list[dict]]:
     if not rows:
         return []
@@ -345,6 +428,7 @@ def cluster_junctions(
                     min_exon=min_exon,
                     max_exon=max_exon,
                     genes=genes,
+                    covered_exons=covered_exons,
                 ):
                     uf.union(ia, ib)
     groups: dict[int, list[dict]] = defaultdict(list)
@@ -557,13 +641,16 @@ def _members_have_labeled_groups(members: list[dict]) -> bool:
 
 
 def _cluster_cohort(members: list[dict], *, control_max: int, control_n: int) -> str:
+    labels = [str(m.get("cohort") or "") for m in members if str(m.get("cohort") or "")]
+    if labels:
+        if any(c == "shared" for c in labels):
+            return "shared"
+        if any(c == "silent" for c in labels):
+            return "silent"
+        if any(c == "cohort" for c in labels):
+            return "cohort"
     if control_max > 0 or control_n > 0:
         return "shared"
-    labels = [str(m.get("cohort") or "") for m in members]
-    if any(c == "silent" for c in labels):
-        return "silent"
-    if any(c == "cohort" for c in labels):
-        return "cohort"
     return "cohort"
 
 
@@ -671,12 +758,19 @@ def cluster_leak(
     max_exon: int = MAX_EXON_NT,
     genes: GeneBodies | None = None,
     contig_len: dict[str, int] | None = None,
+    covered_exons: set[tuple[str, str, int, int]] | None = None,
 ) -> tuple[pd.DataFrame, int]:
     src = select_junctions(leak, genes)
     if src.empty:
         return pd.DataFrame(columns=RESIDUAL_COLUMNS), 0
     rows = src.to_dict(orient="records")
-    clusters = cluster_junctions(rows, min_exon=min_exon, max_exon=max_exon, genes=genes)
+    clusters = cluster_junctions(
+        rows,
+        min_exon=min_exon,
+        max_exon=max_exon,
+        genes=genes,
+        covered_exons=covered_exons,
+    )
     out_rows: list[dict] = []
     n_degenerate = 0
     for members in clusters:
@@ -817,6 +911,7 @@ def write_residuals(
     skip_duplicate: str = "auto",
     require_unique_nh: bool = False,
     fasta: Path | None = None,
+    max_exon: int = MAX_EXON_NT,
 ) -> pd.DataFrame:
     if not leak_tsv.is_file() or leak_tsv.stat().st_size == 0:
         return _write_empty(dest)
@@ -825,7 +920,36 @@ def write_residuals(
         return _write_empty(dest)
     genes = merge_gene_bodies(gene_gtfs)
     contig_len = load_contig_lengths(fasta)
-    out, n_deg = cluster_leak(leak, genes=genes or None, contig_len=contig_len or None)
+    covered_exons: set[tuple[str, str, int, int]] | None = None
+    if samples_json:
+        has_samples = False
+        try:
+            parsed_samples = json.loads(samples_json)
+            has_samples = bool(isinstance(parsed_samples, dict) and parsed_samples.get("samples"))
+        except json.JSONDecodeError:
+            has_samples = False
+        if has_samples:
+            src = select_junctions(leak, genes or None)
+            if not src.empty:
+                cands = _candidate_internal_exons(
+                    src.to_dict(orient="records"),
+                    max_exon=max_exon,
+                    genes=genes or None,
+                )
+                covered_exons = _check_covered_internal_exons(
+                    cands,
+                    samples_json,
+                    min_mapq=min_mapq,
+                    skip_duplicate=skip_duplicate,
+                    require_unique_nh=require_unique_nh,
+                )
+    out, n_deg = cluster_leak(
+        leak,
+        max_exon=max_exon,
+        genes=genes or None,
+        contig_len=contig_len or None,
+        covered_exons=covered_exons,
+    )
     dest.parent.mkdir(parents=True, exist_ok=True)
     if out.empty:
         _write_empty(dest)

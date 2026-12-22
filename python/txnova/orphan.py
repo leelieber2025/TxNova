@@ -37,7 +37,9 @@ _PFAM_VER = re.compile(r"^(PF\d+)\.\d+$", re.IGNORECASE)
 
 TRACKS = {
     "mm39": {"phylop": "phyloP35way", "phastcons": "phastCons35way"},
+    "mm10": {"phylop": "phyloP60way", "phastcons": "phastCons60way"},
     "hg38": {"phylop": "phyloP100way", "phastcons": "phastCons100way"},
+    "hg19": {"phylop": "phyloP100way", "phastcons": "phastCons100way"},
 }
 
 ORPHAN_COLUMNS = [
@@ -71,11 +73,15 @@ ScanFn = Callable[..., list[dict]]
 
 
 def ucsc_genome(assembly: str) -> str | None:
-    a = (assembly or "").strip()
+    a = (assembly or "").strip().split(".", 1)[0]
     if a in {"GRCm39", "mm39"}:
         return "mm39"
+    if a in {"GRCm38", "mm10"}:
+        return "mm10"
     if a in {"GRCh38", "hg38"}:
         return "hg38"
+    if a in {"GRCh37", "hg19"}:
+        return "hg19"
     return None
 
 

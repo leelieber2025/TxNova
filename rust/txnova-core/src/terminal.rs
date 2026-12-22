@@ -16,6 +16,7 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize)]
 struct SampleIn {
@@ -274,19 +275,34 @@ pub fn extend_terminals(
         })
         .collect();
 
+    // Pre-allocate one pooled depth buffer per locus (O(loci) memory instead of
+    // O(loci * samples)), and accumulate each sample in streaming fashion.
+    let pooled: Vec<Mutex<(Vec<u32>, Vec<u32>)>> = windows
+        .iter()
+        .map(|&(lwin, rwin)| {
+            let l = lwin
+                .map(|(ls, le)| vec![0u32; (le - ls + 1) as usize])
+                .unwrap_or_default();
+            let r = rwin
+                .map(|(rs, re)| vec![0u32; (re - rs + 1) as usize])
+                .unwrap_or_default();
+            Mutex::new((l, r))
+        })
+        .collect();
+
     // Scan each sample in parallel via run_bam_jobs (avoids opening all BAMs at once).
-    let per_sample = sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
+    sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
         let sample = &samples.samples[si];
         let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
         let mut reader = bam::open_indexed(Path::new(&sample.bam))?;
-        let mut sample_depths: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(loci.len());
+        let mut ldepth: Vec<u32> = Vec::new();
+        let mut rdepth: Vec<u32> = Vec::new();
         for (i, loc) in loci.iter().enumerate() {
             let (lwin, rwin) = windows[i];
-            let mut ldepth = match lwin {
-                Some((ls, le)) => vec![0u32; (le - ls + 1) as usize],
-                None => Vec::new(),
-            };
             if let Some((ls, le)) = lwin {
+                let len = (le - ls + 1) as usize;
+                ldepth.clear();
+                ldepth.resize(len, 0);
                 add_depth(
                     &mut reader,
                     Path::new(&sample.bam),
@@ -300,12 +316,13 @@ pub fn extend_terminals(
                     skip,
                     cfg.require_unique_nh,
                 )?;
+            } else {
+                ldepth.clear();
             }
-            let mut rdepth = match rwin {
-                Some((rs, re)) => vec![0u32; (re - rs + 1) as usize],
-                None => Vec::new(),
-            };
             if let Some((rs, re)) = rwin {
+                let len = (re - rs + 1) as usize;
+                rdepth.clear();
+                rdepth.resize(len, 0);
                 add_depth(
                     &mut reader,
                     Path::new(&sample.bam),
@@ -319,52 +336,45 @@ pub fn extend_terminals(
                     skip,
                     cfg.require_unique_nh,
                 )?;
+            } else {
+                rdepth.clear();
             }
-            sample_depths.push((ldepth, rdepth));
+            let mut guard = pooled[i].lock().unwrap();
+            for (acc, &v) in guard.0.iter_mut().zip(ldepth.iter()) {
+                *acc = acc.saturating_add(v);
+            }
+            for (acc, &v) in guard.1.iter_mut().zip(rdepth.iter()) {
+                *acc = acc.saturating_add(v);
+            }
         }
-        Ok(sample_depths)
+        Ok(())
     })?;
 
     for (i, loc) in loci.iter().enumerate() {
         let (lwin, rwin) = windows[i];
+        let guard = pooled[i].lock().unwrap();
         lefts[i] = match lwin {
-            Some((ls, le)) => {
-                let mut pooled = vec![0u32; (le - ls + 1) as usize];
-                for s in &per_sample {
-                    for (acc, &v) in pooled.iter_mut().zip(s[i].0.iter()) {
-                        *acc = acc.saturating_add(v);
-                    }
-                }
-                walk_terminal(
-                    &pooled,
-                    ls,
-                    le,
-                    -1,
-                    cfg.max_terminal_nt,
-                    cfg.min_depth,
-                    cfg.max_gap_nt,
-                )
-            }
+            Some((ls, le)) => walk_terminal(
+                &guard.0,
+                ls,
+                le,
+                -1,
+                cfg.max_terminal_nt,
+                cfg.min_depth,
+                cfg.max_gap_nt,
+            ),
             None => loc.intron_start,
         };
         rights[i] = match rwin {
-            Some((rs, re)) => {
-                let mut pooled = vec![0u32; (re - rs + 1) as usize];
-                for s in &per_sample {
-                    for (acc, &v) in pooled.iter_mut().zip(s[i].1.iter()) {
-                        *acc = acc.saturating_add(v);
-                    }
-                }
-                walk_terminal(
-                    &pooled,
-                    rs,
-                    rs,
-                    1,
-                    cfg.max_terminal_nt,
-                    cfg.min_depth,
-                    cfg.max_gap_nt,
-                )
-            }
+            Some((rs, _re)) => walk_terminal(
+                &guard.1,
+                rs,
+                rs,
+                1,
+                cfg.max_terminal_nt,
+                cfg.min_depth,
+                cfg.max_gap_nt,
+            ),
             None => loc.intron_end,
         };
     }
@@ -397,9 +407,146 @@ pub fn extend_terminals(
     Ok(loci.len())
 }
 
+/// True iff `depth` has at least one covered base (`>= min_depth`) and no
+/// contiguous uncovered run longer than `max_gap`.
+pub fn is_continuously_covered(depth: &[u32], min_depth: u32, max_gap: u64) -> bool {
+    if depth.is_empty() {
+        return false;
+    }
+    let mut run = 0u64;
+    let mut any_covered = false;
+    for &d in depth {
+        if d >= min_depth {
+            any_covered = true;
+            run = 0;
+        } else {
+            run += 1;
+            if run > max_gap {
+                return false;
+            }
+        }
+    }
+    any_covered
+}
+
+struct ExonCand {
+    id: String,
+    chrom: String,
+    strand: char,
+    start: u64,
+    end: u64,
+}
+
+fn load_exon_cands(path: &Path) -> Result<Vec<ExonCand>> {
+    let f =
+        File::open(path).map_err(|e| CoreError::fail(format!("open {}: {e}", path.display())))?;
+    let mut out = Vec::new();
+    for (i, line) in BufReader::new(f).lines().enumerate() {
+        let line = line?;
+        if i == 0 && line.contains("interval_id") {
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut p = line.split('\t');
+        let id = p.next().unwrap_or("").to_string();
+        let chrom = p.next().unwrap_or("").to_string();
+        let strand = p.next().unwrap_or(".").chars().next().unwrap_or('.');
+        let start: u64 = p
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| CoreError::fail(format!("bad start on {id}")))?;
+        let end: u64 = p
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| CoreError::fail(format!("bad end on {id}")))?;
+        if id.is_empty() || chrom.is_empty() || start == 0 || end < start {
+            continue;
+        }
+        out.push(ExonCand {
+            id,
+            chrom,
+            strand,
+            start,
+            end,
+        });
+    }
+    Ok(out)
+}
+
+/// Check whether candidate internal exons between adjacent residual introns
+/// have continuous cohort read coverage.
+pub fn check_internal_exons(
+    intervals_tsv: &str,
+    out_tsv: &str,
+    samples_json: &str,
+    cfg_json: &str,
+) -> Result<usize> {
+    let cfg: Cfg = serde_json::from_str(cfg_json)?;
+    let samples: SamplesJson = serde_json::from_str(samples_json)?;
+    if samples.samples.is_empty() {
+        return Err(CoreError::fail("check_internal_exons: no samples"));
+    }
+    let cands = load_exon_cands(Path::new(intervals_tsv))?;
+    if cands.is_empty() {
+        write_tsv(Path::new(out_tsv), &["interval_id", "covered"], &[])?;
+        return Ok(0);
+    }
+
+    let pooled: Vec<Mutex<Vec<u32>>> = cands
+        .iter()
+        .map(|c| Mutex::new(vec![0u32; (c.end - c.start + 1) as usize]))
+        .collect();
+
+    sys_mem::run_bam_jobs(cfg.threads, samples.samples.len(), |si| {
+        let sample = &samples.samples[si];
+        let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
+        let mut reader = bam::open_indexed(Path::new(&sample.bam))?;
+        let mut scratch: Vec<u32> = Vec::new();
+        for (i, cand) in cands.iter().enumerate() {
+            let len = (cand.end - cand.start + 1) as usize;
+            scratch.clear();
+            scratch.resize(len, 0);
+            add_depth(
+                &mut reader,
+                Path::new(&sample.bam),
+                &cand.chrom,
+                cand.start,
+                cand.end,
+                &mut scratch,
+                &sample.strandedness,
+                cand.strand,
+                cfg.min_mapq,
+                skip,
+                cfg.require_unique_nh,
+            )?;
+            let mut guard = pooled[i].lock().unwrap();
+            for (acc, &v) in guard.iter_mut().zip(scratch.iter()) {
+                *acc = acc.saturating_add(v);
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut rows = Vec::with_capacity(cands.len());
+    for (i, cand) in cands.iter().enumerate() {
+        let guard = pooled[i].lock().unwrap();
+        let ok = is_continuously_covered(&guard, cfg.min_depth, cfg.max_gap_nt);
+        rows.push(vec![
+            cand.id.clone(),
+            if ok { "true" } else { "false" }.into(),
+        ]);
+    }
+    write_tsv(Path::new(out_tsv), &["interval_id", "covered"], &rows)?;
+    Ok(cands.len())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{walk_terminal, Cfg, SamplesJson};
+    use super::{is_continuously_covered, walk_terminal, Cfg, SamplesJson};
 
     #[test]
     fn terminal_samples_ignore_group_labels_and_keep_the_full_cohort() {
@@ -438,5 +585,12 @@ mod tests {
         let depth = vec![0, 1, 1, 1, 1, 1, 0, 0]; // pos 1..8
         let last = walk_terminal(&depth, start, 2, 1, 20, 1, 0);
         assert_eq!(last, 6);
+    }
+
+    #[test]
+    fn internal_exon_continuous_coverage() {
+        assert!(is_continuously_covered(&[2, 2, 0, 0, 1, 1], 1, 2));
+        assert!(!is_continuously_covered(&[2, 2, 0, 0, 0, 1, 1], 1, 2));
+        assert!(!is_continuously_covered(&[0, 0, 0], 1, 5));
     }
 }

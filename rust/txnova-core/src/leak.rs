@@ -56,6 +56,10 @@ struct LeakCfg {
     #[serde(default = "d_max_ctrl")]
     max_control_support: u64,
     #[serde(default)]
+    max_control_cpm: Option<f64>,
+    #[serde(default)]
+    max_control_ratio: Option<f64>,
+    #[serde(default)]
     fasta: String,
 }
 
@@ -225,7 +229,7 @@ fn census_one_sample(
     sample: &SampleIn,
     cfg: &LeakCfg,
     fa: Option<&FastaIndex>,
-) -> Result<(HashMap<JuncKey, u64>, u64)> {
+) -> Result<(HashMap<JuncKey, u64>, u64, u64)> {
     let mut reader = bam::open_sequential(Path::new(&sample.bam))?;
     let names = tid_names(reader.header());
     let skip = skip_dup(&cfg.skip_duplicate, sample.dup_flag_seen);
@@ -234,6 +238,7 @@ fn census_one_sample(
     let mut motif_cache: HashMap<(String, u64, u64), (bool, bool)> = HashMap::new();
     let mut last_tid = i32::MIN;
     let mut n_pending_drop = 0u64;
+    let mut total_frags = 0u64;
 
     for rec in reader.records() {
         let rec = rec.map_err(|e| CoreError::fail(format!("BAM read: {e}")))?;
@@ -250,6 +255,7 @@ fn census_one_sample(
             }
             let qn = rec.qname().to_vec();
             if let Some(mate) = pending.remove(&qn) {
+                total_frags += 1;
                 let mut frag: HashMap<JuncKey, u64> = HashMap::new();
                 add_introns(
                     &rec,
@@ -298,6 +304,7 @@ fn census_one_sample(
                 pending.insert(qn, rec);
             }
         } else {
+            total_frags += 1;
             add_introns(
                 &rec,
                 &names,
@@ -309,7 +316,7 @@ fn census_one_sample(
         }
     }
     n_pending_drop += pending.len() as u64;
-    Ok((counts, n_pending_drop))
+    Ok((counts, n_pending_drop, total_frags))
 }
 
 fn merged_introns(transcripts: &[Transcript]) -> HashSet<(String, u64, u64, char)> {
@@ -433,10 +440,12 @@ pub fn leak_scan(
         census_one_sample(&samples.samples[si], &cfg, fa.as_ref())
     })?;
     let mut n_pending_drop = 0u64;
+    let mut sample_frags: Vec<u64> = Vec::with_capacity(raw.len());
     let per_sample: Vec<_> = raw
         .into_iter()
-        .map(|(m, d)| {
+        .map(|(m, d, f)| {
             n_pending_drop += d;
+            sample_frags.push(f);
             m
         })
         .collect();
@@ -478,9 +487,45 @@ pub fn leak_scan(
         let control_n = ctrl_idx.iter().filter(|&&i| counts[i] > 0).count();
         let treat_sum: u64 = treat_idx.iter().map(|&i| counts[i]).sum();
         let treat_n = treat_idx.iter().filter(|&&i| counts[i] > 0).count();
+        let cpm = |idx: usize| -> f64 {
+            let f = sample_frags[idx];
+            if f == 0 {
+                0.0
+            } else {
+                (counts[idx] as f64) * 1e6 / (f as f64)
+            }
+        };
+        let control_max_cpm = ctrl_idx
+            .iter()
+            .map(|&i| cpm(i))
+            .fold(0.0f64, f64::max);
+        let treat_mean_cpm = if treat_idx.is_empty() {
+            0.0
+        } else {
+            treat_idx.iter().map(|&i| cpm(i)).sum::<f64>() / (treat_idx.len() as f64)
+        };
+        let treat_mean = if treat_idx.is_empty() {
+            0.0
+        } else {
+            (treat_sum as f64) / (treat_idx.len() as f64)
+        };
+        let is_silent = control_max <= cfg.max_control_support
+            || cfg
+                .max_control_cpm
+                .is_some_and(|lim| control_max_cpm <= lim)
+            || cfg.max_control_ratio.is_some_and(|lim| {
+                let ratio = if treat_mean_cpm > 0.0 {
+                    control_max_cpm / treat_mean_cpm
+                } else if treat_mean > 0.0 {
+                    (control_max as f64) / treat_mean
+                } else {
+                    f64::INFINITY
+                };
+                ratio <= lim
+            });
         let cohort = if ctrl_idx.is_empty() {
             "cohort"
-        } else if control_max <= cfg.max_control_support {
+        } else if is_silent {
             "silent"
         } else {
             "shared"

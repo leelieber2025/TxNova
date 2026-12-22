@@ -118,14 +118,18 @@ fn count_fragment(
 ) {
     let mut filtered: HashSet<(&str, &str)> = HashSet::new();
     for (chrom, g, tid) in hits {
-        match tx_introns.get(&(chrom.clone(), tid.clone())) {
-            Some(introns) if !introns.is_empty() => {
-                if ns.iter().any(|j| introns.contains(j)) {
+        if ns.is_empty() {
+            // Unspliced fragment overlapping an exon is compatible with both
+            // single-exon and multi-exon transcripts so TPM is comparable
+            // across exon structures.
+            filtered.insert((g.as_str(), tid.as_str()));
+        } else {
+            // Spliced fragment is compatible only with transcripts whose
+            // annotated introns contain every observed CIGAR N.
+            if let Some(introns) = tx_introns.get(&(chrom.clone(), tid.clone())) {
+                if !introns.is_empty() && ns.iter().all(|j| introns.contains(j)) {
                     filtered.insert((g.as_str(), tid.as_str()));
                 }
-            }
-            _ => {
-                filtered.insert((g.as_str(), tid.as_str()));
             }
         }
     }

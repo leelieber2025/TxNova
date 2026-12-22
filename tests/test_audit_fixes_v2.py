@@ -1,0 +1,342 @@
+"""Regression tests for the 12 audit findings (bridge, gap mask, TPM, chaining,
+control ratio, Fickett, TE regex/Pfam, network stamp retry, .fai assembly,
+streaming terminal memory, cgroup/Slurm memory, privacy defaults).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from txnova import _core
+from txnova.config import (
+    TxNovaConfig,
+    infer_assembly_from_fai,
+    load_config,
+)
+from txnova.errors import TxNovaError
+from txnova.gene_score import _te_hit, rank_loci, stage2_adjust, write_gene_rank
+from txnova.leak import write_shared
+from txnova.orchestrator import _table_error_count
+from txnova.orphan import ucsc_genome
+from txnova.residual import MAX_EXON_NT, cluster_junctions, write_residuals
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def test_bridge_not_defeated_by_terminal_extension(tmp_path: Path) -> None:
+    """Issue 1: A terminal exon extended past the splice site still catches bridges."""
+    # junc_bridge.bam has a spliced read with CIGAR N = 451..499 (donor base 450, acceptor 500).
+    # Even if locus terminal exon was extended from 450 to 470, bridge must still be caught.
+    ref = tmp_path / "ref.gtf"
+    ref.write_text(
+        'chr1\tX\ttranscript\t500\t700\t.\t+\t.\tgene_id "G_REF"; transcript_id "T_REF";\n'
+        'chr1\tX\texon\t500\t700\t.\t+\t.\tgene_id "G_REF"; transcript_id "T_REF";\n',
+        encoding="utf-8",
+    )
+    univ = tmp_path / "univ.gtf"
+    univ.write_text(
+        ref.read_text()
+        + 'chr1\tX\ttranscript\t350\t470\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+        'chr1\tX\texon\t350\t400\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+        'chr1\tX\texon\t420\t470\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n',
+        encoding="utf-8",
+    )
+    reps = tmp_path / "reps.tsv"
+    reps.write_text("locus_id\ttranscript_id\nRSDL.1\tRSDL.1.1\n", encoding="utf-8")
+    samples = json.dumps(
+        {
+            "samples": [
+                {
+                    "sample_id": "t1",
+                    "bam": str(FIXTURES / "junc_bridge.bam"),
+                    "dup_flag_seen": False,
+                }
+            ]
+        }
+    )
+    out = tmp_path / "struct.tsv"
+    _core.structure_scan(
+        str(univ),
+        str(ref),
+        "",
+        str(reps),
+        str(FIXTURES / "genome.fa"),
+        samples,
+        str(out),
+        json.dumps({"strandedness": "unstranded", "min_mapq": 0, "skip_duplicate": "never"}),
+    )
+    df = pd.read_csv(out, sep="\t")
+    assert int(df.iloc[0]["bridge_read_count"]) >= 1
+
+
+def test_neighbor_residual_masked_in_gap_mean(tmp_path: Path) -> None:
+    """Issue 2: Another novel locus in the gap does not inflate gap_mean_depth."""
+    # quant_exon_hit.bam has a read at 100..150 (in the gap between RSDL.1 at 10..50 and G_REF at 500..700).
+    ref = tmp_path / "ref.gtf"
+    ref.write_text(
+        'chr1\tX\ttranscript\t500\t700\t.\t+\t.\tgene_id "G_REF"; transcript_id "T_REF";\n'
+        'chr1\tX\texon\t500\t700\t.\t+\t.\tgene_id "G_REF"; transcript_id "T_REF";\n',
+        encoding="utf-8",
+    )
+    base_locus = (
+        'chr1\tX\ttranscript\t10\t50\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+        'chr1\tX\texon\t10\t50\t.\t+\t.\tgene_id "RSDL.1"; transcript_id "RSDL.1.1";\n'
+    )
+    neighbor = (
+        'chr1\tX\ttranscript\t100\t200\t.\t+\t.\tgene_id "RSDL.2"; transcript_id "RSDL.2.1";\n'
+        'chr1\tX\texon\t100\t200\t.\t+\t.\tgene_id "RSDL.2"; transcript_id "RSDL.2.1";\n'
+    )
+    reps = tmp_path / "reps.tsv"
+    reps.write_text("locus_id\ttranscript_id\nRSDL.1\tRSDL.1.1\n", encoding="utf-8")
+    samples = json.dumps(
+        {
+            "samples": [
+                {
+                    "sample_id": "t1",
+                    "bam": str(FIXTURES / "quant_exon_hit.bam"),
+                    "dup_flag_seen": False,
+                }
+            ]
+        }
+    )
+    cfg = json.dumps({"strandedness": "unstranded", "min_mapq": 0, "skip_duplicate": "never"})
+
+    # Without neighbor in universe, the read at 100..200 raises gap_mean > 0.
+    univ_no_nb = tmp_path / "u1.gtf"
+    univ_no_nb.write_text(ref.read_text() + base_locus, encoding="utf-8")
+    out1 = tmp_path / "s1.tsv"
+    _core.structure_scan(
+        str(univ_no_nb), str(ref), "", str(reps), str(FIXTURES / "genome.fa"), samples, str(out1), cfg
+    )
+    gm_unmasked = float(pd.read_csv(out1, sep="\t").iloc[0]["gap_mean_depth"])
+    assert gm_unmasked > 0.0
+
+    # With neighbor RSDL.2 covering 100..200 in universe, gap_mean drops to 0.0.
+    univ_with_nb = tmp_path / "u2.gtf"
+    univ_with_nb.write_text(ref.read_text() + base_locus + neighbor, encoding="utf-8")
+    out2 = tmp_path / "s2.tsv"
+    _core.structure_scan(
+        str(univ_with_nb), str(ref), "", str(reps), str(FIXTURES / "genome.fa"), samples, str(out2), cfg
+    )
+    gm_masked = float(pd.read_csv(out2, sep="\t").iloc[0]["gap_mean_depth"])
+    assert gm_masked == 0.0
+
+
+def test_residual_does_not_merge_distant_uncovered_loci(tmp_path: Path) -> None:
+    """Issue 4: Default MAX_EXON_NT is 2000 and uncovered gaps do not chain."""
+    assert MAX_EXON_NT == 2_000
+    # 12.5 kb apart -> never merged
+    rows = [
+        {"chrom": "chr1", "start": 1000, "end": 1200, "strand": "+"},
+        {"chrom": "chr1", "start": 13_700, "end": 13_900, "strand": "+"},
+    ]
+    assert len(cluster_junctions(rows)) == 2
+
+    # 300 bp apart, but zero coverage between them in BAM -> not merged when samples_json given
+    leak = tmp_path / "leak.tsv"
+    pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "start": 100,
+                "end": 160,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "treat_sum": 10,
+                "treat_n_detected": 2,
+                "control_max": 0,
+                "cohort": "silent",
+                "nearest_distance_bp": 5000,
+                "nearest_gene_name": "Far",
+            },
+            {
+                "chrom": "chr1",
+                "start": 500,
+                "end": 560,
+                "strand": "+",
+                "status": "unassembled",
+                "overlaps_gene": False,
+                "treat_sum": 10,
+                "treat_n_detected": 2,
+                "control_max": 0,
+                "cohort": "silent",
+                "nearest_distance_bp": 5000,
+                "nearest_gene_name": "Far",
+            },
+        ]
+    ).to_csv(leak, sep="\t", index=False)
+    samples = json.dumps(
+        {
+            "samples": [
+                {
+                    "sample_id": "t1",
+                    "bam": str(FIXTURES / "ctrl_1.bam"),
+                    "strandedness": "unstranded",
+                    "dup_flag_seen": False,
+                }
+            ]
+        }
+    )
+    dest = tmp_path / "residual.tsv"
+    res = write_residuals(leak, dest, samples_json=samples, min_mapq=0, skip_duplicate="never")
+    assert len(res) == 2
+
+
+def test_control_ratio_allows_single_stray_control_read(tmp_path: Path) -> None:
+    """Issue 5: A locus with cohort=silent (passed ratio/CPM) is not moved to shared."""
+    residual = tmp_path / "residual.tsv"
+    residual.write_text(
+        "residual_id\tcontrol_max\tcontrol_n_detected\tcohort\n"
+        "RSDL.1\t1\t1\tsilent\n"
+        "RSDL.2\t20\t2\tshared\n",
+        encoding="utf-8",
+    )
+    unnamed = tmp_path / "unnamed.tsv"
+    unnamed.write_text(
+        "locus_id\tlocus_coord\tn_exons\nRSDL.1\tchr1:1-10:+\t2\nRSDL.2\tchr1:20-40:+\t2\n",
+        encoding="utf-8",
+    )
+    dest = tmp_path / "shared.tsv"
+    out = write_shared(residual=residual, structure_tables=[unnamed], dest=dest)
+    assert list(out["locus_id"]) == ["RSDL.2"]
+
+
+def test_te_regex_word_boundaries_and_pfam_acc() -> None:
+    """Issue 7: No false positives on Nerve/Conserved/Ultra; Pfam acc catches TEs."""
+    assert not _te_hit("NGF", "Nerve growth factor")
+    assert not _te_hit("DUF123", "Conserved domain of unknown function")
+    assert not _te_hit("Ultra_1", "Ultra-high sulfur protein")
+    assert _te_hit("Gag_p30", "Gag P30")
+    assert _te_hit("rve", "Integrase core domain")
+    assert _te_hit("UnknownName", "Unknown desc", acc="PF00665.29")
+    adj, fl = stage2_adjust(
+        {"n_exons": 2},
+        pfam_name="NGF",
+        pfam_desc="Nerve growth factor",
+        phylop_mean=1.0,
+        pfam_acc="PF00243",
+    )
+    assert adj == 0.0
+    assert "te" not in fl
+
+
+def test_fickett_used_in_stage1_ranking() -> None:
+    """Issue 6: Fickett score contributes to stage1 ranking."""
+    base = {
+        "chrom": "chr1",
+        "start": 1000,
+        "end": 2000,
+        "n_exons": 2,
+        "length_nt": 500,
+        "junction_support": "10",
+        "longest_orf_aa": 100,
+        "orf_complete": True,
+        "coding_score": 0.2,
+        "coding_label": "coding",
+        "nearest_distance_bp": 10000,
+        "treat_n_detected": 3,
+    }
+    hi = {**base, "locus_id": "HI", "fickett_score": 1.1}
+    lo = {**base, "locus_id": "LO", "fickett_score": 0.5}
+    ranked = rank_loci(pd.DataFrame([lo, hi]))
+    assert list(ranked["locus_id"]) == ["HI", "LO"]
+
+
+def test_network_error_recorded_and_detected_for_retry(tmp_path: Path) -> None:
+    """Issue 8: function_error is written to gene_rank.tsv and detected by _table_error_count."""
+    src = tmp_path / "u.tsv"
+    pd.DataFrame(
+        [
+            {
+                "locus_id": "L1",
+                "locus_coord": "chr1:1-400:+",
+                "chrom": "chr1",
+                "start": 1,
+                "end": 400,
+                "n_exons": 2,
+                "length_nt": 400,
+                "exon_structure": "1-200,300-400",
+                "nearest_gene_name": "X",
+                "nearest_distance_bp": 20000,
+                "treat_median_tpm": 5,
+                "control_max_tpm": 0,
+                "treat_n_detected": 3,
+                "junction_support": "10",
+                "longest_orf_aa": 90,
+                "orf_complete": True,
+                "coding_score": 0.5,
+                "coding_label": "coding",
+            }
+        ]
+    ).to_csv(src, sep="\t", index=False)
+
+    def fail_fetch(*_a, **_k):
+        raise OSError("network unreachable")
+
+    def fail_scan(*_a, **_k):
+        raise OSError("network unreachable")
+
+    peps = tmp_path / "pep.fa"
+    peps.write_text(">L1|t|90\nM" + "A" * 89 + "\n", encoding="utf-8")
+    dest = tmp_path / "gene_rank.tsv"
+    out = write_gene_rank(
+        [src],
+        dest,
+        peptides_fa=peps,
+        assembly="GRCm39",
+        scan=fail_scan,
+        fetch=fail_fetch,
+    )
+    assert "function_error" in out.columns
+    assert _table_error_count(dest, "function_error") == 1
+
+
+def test_assembly_inferred_and_validated_from_fai(tmp_path: Path) -> None:
+    """Issue 9: GRCh37 / GRCm38 inferred from .fai chr1 length; mismatch rejected."""
+    fa37 = tmp_path / "hg19.fa"
+    fa37.write_text(">chr1\nACGT\n", encoding="utf-8")
+    Path(str(fa37) + ".fai").write_text("chr1\t249250621\t6\t4\t5\n", encoding="utf-8")
+    assert infer_assembly_from_fai(fa37) == "GRCh37"
+    assert ucsc_genome("GRCh37") == "hg19"
+    assert ucsc_genome("GRCm38") == "mm10"
+
+    gtf = tmp_path / "h.gtf"
+    gtf.write_text(
+        'chr1\tHAVANA\tgene\t1\t10\t.\t+\t.\tgene_id "ENSG00000139618";\n',
+        encoding="utf-8",
+    )
+    sheet = tmp_path / "s.tsv"
+    sheet.write_text("sample_id\tbam\tgroup\tstrandedness\n", encoding="utf-8")
+    cfg_p = tmp_path / "c.yaml"
+    cfg_p.write_text(
+        f"genome:\n  fasta: {fa37}\n  annotation: {gtf}\nsamples: s.tsv\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_p)
+    assert cfg.species == "human"
+    assert cfg.genome.assembly == "GRCh37"
+
+    # Explicit wrong assembly raises error
+    cfg_bad = tmp_path / "bad.yaml"
+    cfg_bad.write_text(
+        f"genome:\n  fasta: {fa37}\n  annotation: {gtf}\n  assembly: GRCh38\nsamples: s.tsv\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TxNovaError, match="GRCh37"):
+        load_config(cfg_bad)
+
+
+def test_privacy_defaults_disable_network_uploads() -> None:
+    """Issue 12: fold and orphan default to False."""
+    cfg = TxNovaConfig.model_validate(
+        {
+            "genome": {"fasta": "/a.fa", "annotation": "/a.gtf"},
+            "samples": "/s.tsv",
+        }
+    )
+    assert cfg.coding.fold is False
+    assert cfg.coding.orphan is False

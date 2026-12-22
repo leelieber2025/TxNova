@@ -49,9 +49,38 @@ _UNPLACED = re.compile(
 )
 _PRIMARY = re.compile(r"^chr([1-9]|1[0-9]|2[0-2]|[XY])$", re.IGNORECASE)
 _TE = re.compile(
-    r"gag|pol\b|rve|rnase[_ ]?h|mlvin|integrase|rvt|ltr|erv\b|transpos|dde_tnp|"
+    r"\bgag\b|gag[_-]|[_-]gag|\bpol\b|\brve\b|rnase[_ ]?h|\bmlvin\b|integrase|"
+    r"\brvt\b|rvt[_-]|\bltr\b|\berv\b|transpos|dde_tnp|"
     r"retrovir|tlv_|capsid|\bcoat\b",
     re.IGNORECASE,
+)
+# Canonical Pfam accessions for retroviral / transposable-element domains.
+_TE_PFAM_ACC = frozenset(
+    {
+        "PF00075",  # RNase_H
+        "PF00077",  # RVP (retroviral aspartyl protease)
+        "PF00078",  # RVT_1
+        "PF00098",  # zf-CCHC (retroviral gag knuckle)
+        "PF00552",  # Integrase_DNA
+        "PF00607",  # Gag_p24
+        "PF00665",  # rve (Integrase core domain)
+        "PF00692",  # dUTPase (retroviral)
+        "PF00872",  # Transposase_mut
+        "PF01609",  # DDE_Tnp_1
+        "PF02093",  # Gag_p30
+        "PF02992",  # Transposase_21
+        "PF02994",  # Transposase_22
+        "PF03184",  # DDE_1
+        "PF03221",  # Tc5_transposase
+        "PF03732",  # Retrotrans_gag
+        "PF05699",  # Dimer_Tnp_hAT
+        "PF07727",  # RVT_2
+        "PF13358",  # DDE_3
+        "PF13456",  # RVT_3
+        "PF13610",  # DDE_Tnp_1_2
+        "PF13843",  # DDE_Tnp_1_6
+        "PF13976",  # GAG_pre-integrs
+    }
 )
 _PROCESSED = re.compile(
     r"atp.?synt|mt_atp|cox[1-3]?\b|cytochrom|nadh_dehydro|ef-hand|aif-1|"
@@ -111,7 +140,10 @@ def chrom_class(chrom: Any) -> str:
     return "other"
 
 
-def _te_hit(name: Any, desc: Any) -> bool:
+def _te_hit(name: Any, desc: Any, acc: Any = "") -> bool:
+    acc_clean = str(acc or "").strip().split(".", 1)[0].upper()
+    if acc_clean and acc_clean in _TE_PFAM_ACC:
+        return True
     blob = f"{name or ''} {desc or ''}"
     return bool(_TE.search(blob))
 
@@ -189,6 +221,15 @@ def stage1_score(rec: dict[str, Any]) -> tuple[float, list[str]]:
     elif hexamer is not None and hexamer < -0.3:
         score -= 5
 
+    fickett = _num(rec.get("fickett_score"))
+    if fickett is not None:
+        if fickett >= 0.95:
+            score += 6
+        elif fickett >= 0.74:
+            score += 2
+        elif fickett < 0.74:
+            score -= 3
+
     dist = _num(rec.get("nearest_distance_bp"))
     if dist is not None and dist >= 5000:
         score += min(10.0, math.log10(dist + 1))
@@ -209,11 +250,12 @@ def stage2_adjust(
     pfam_name: str,
     pfam_desc: str,
     phylop_mean: float | None,
+    pfam_acc: str = "",
 ) -> tuple[float, list[str]]:
     extra = 0.0
     flags: list[str] = []
     n_ex = _int(rec.get("n_exons"), 1)
-    if _te_hit(pfam_name, pfam_desc):
+    if _te_hit(pfam_name, pfam_desc, pfam_acc):
         extra -= 50
         flags.append("te")
     elif n_ex == 1 and _processed_hit(pfam_name, pfam_desc):
@@ -403,6 +445,7 @@ def write_gene_rank(
             pfam_name=str(info.get("pfam_name") or ""),
             pfam_desc=str(info.get("pfam_desc") or ""),
             phylop_mean=_num(info.get("phylop_mean")),
+            pfam_acc=str(info.get("pfam_acc") or ""),
         )
         extra_scores[locus] = adj
         extra_flags[locus] = ",".join(fl)
@@ -442,9 +485,11 @@ def write_gene_rank(
             "phylop_mean",
             "phastcons_mean",
             "pfam_name",
+            "pfam_acc",
             "pfam_evalue",
             "pfam_desc",
             "n_pfam",
+            "function_error",
         )
         if c in ranked.columns
     ]

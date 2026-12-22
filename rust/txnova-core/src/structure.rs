@@ -56,6 +56,7 @@ struct LocusPrep {
     na: [String; 4],
     gap: Option<(u64, u64)>,
     gene_exons: Vec<(u64, u64)>,
+    mask_intervals: Vec<(u64, u64)>,
 }
 
 fn d_rf() -> String {
@@ -153,7 +154,13 @@ pub fn structure_scan(
         genes_by_chrom.entry(g.chrom.clone()).or_default().push(g);
     }
     let mut exons_by_gene: HashMap<(String, String), Vec<(u64, u64)>> = HashMap::new();
+    let mut ref_gene_ids: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for g in &reference.genes {
+        ref_gene_ids.insert((g.chrom.clone(), g.gene_id.clone()));
+    }
     for rt in &reference.transcripts {
+        ref_gene_ids.insert((rt.chrom.clone(), rt.gene_id.clone()));
         let slot = exons_by_gene
             .entry((rt.chrom.clone(), rt.gene_id.clone()))
             .or_default();
@@ -161,7 +168,18 @@ pub fn structure_scan(
             slot.push((e.start, e.end));
         }
     }
+    // Novel/residual exons per chromosome (excluded from gap_mean of other loci).
+    let mut novel_exons_by_chrom: HashMap<String, Vec<(String, char, u64, u64)>> = HashMap::new();
+    for mt in &merged.transcripts {
+        if !ref_gene_ids.contains(&(mt.chrom.clone(), mt.gene_id.clone())) {
+            let slot = novel_exons_by_chrom.entry(mt.chrom.clone()).or_default();
+            for e in &mt.exons {
+                slot.push((mt.gene_id.clone(), mt.strand, e.start, e.end));
+            }
+        }
+    }
     let empty_genes: Vec<&crate::gtf::GeneBody> = Vec::new();
+    let empty_novel: Vec<(String, char, u64, u64)> = Vec::new();
 
     let fmt_near = |n: &Option<(String, String, u64, char, u64, u64)>| -> [String; 4] {
         match n {
@@ -212,6 +230,23 @@ pub fn structure_scan(
                 gene_exons.push((*gs, *ge));
             }
         }
+        let mut mask_intervals: Vec<(u64, u64)> = Vec::new();
+        if let Some((g0, g1)) = gap {
+            let chrom_novel = novel_exons_by_chrom
+                .get(&t.chrom)
+                .unwrap_or(&empty_novel);
+            for (other_gid, other_strand, es, ee) in chrom_novel {
+                if other_gid == &t.gene_id || other_gid == locus_id {
+                    continue;
+                }
+                if !uns_t && *other_strand != '.' && *other_strand != t.strand {
+                    continue;
+                }
+                if *es <= g1 && *ee >= g0 {
+                    mask_intervals.push((*es, *ee));
+                }
+            }
+        }
         preps.push(LocusPrep {
             locus_id: locus_id.clone(),
             t,
@@ -225,6 +260,7 @@ pub fn structure_scan(
             na: fmt_near(&near_any),
             gap,
             gene_exons,
+            mask_intervals,
         });
     }
 
@@ -321,6 +357,7 @@ fn scan_one_sample(
             &p.t,
             p.gap,
             &p.gene_exons,
+            &p.mask_intervals,
             cfg.discontinuity_valley_bp,
             cfg.discontinuity_window_bp,
             &cfg.strandedness,

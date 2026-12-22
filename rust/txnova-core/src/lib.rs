@@ -179,6 +179,22 @@ fn extend_terminals(
     json_dict(py, serde_json::json!({ "n_loci": n }))
 }
 
+#[pyfunction]
+fn check_internal_exons(
+    py: Python<'_>,
+    intervals_tsv: &str,
+    out_tsv: &str,
+    samples_json: &str,
+    cfg_json: &str,
+) -> PyResult<Py<PyDict>> {
+    let n = py
+        .allow_threads(|| {
+            terminal::check_internal_exons(intervals_tsv, out_tsv, samples_json, cfg_json)
+        })
+        .map_err(map_err)?;
+    json_dict(py, serde_json::json!({ "n_intervals": n }))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TxNovaError", m.py().get_type::<TxNovaError>())?;
@@ -190,5 +206,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scan_orfs, m)?)?;
     m.add_function(wrap_pyfunction!(leak_scan, m)?)?;
     m.add_function(wrap_pyfunction!(extend_terminals, m)?)?;
+    m.add_function(wrap_pyfunction!(check_internal_exons, m)?)?;
     Ok(())
 }

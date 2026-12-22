@@ -64,8 +64,8 @@ def test_model_direct() -> None:
     assert cfg.species == "auto"
     assert cfg.quantify.library_layout == "auto"
     assert cfg.coding.hexamer_table is None
-    assert cfg.coding.fold is True
-    assert cfg.coding.orphan is True
+    assert cfg.coding.fold is False
+    assert cfg.coding.orphan is False
     assert cfg.filters.reject_bridging_junction is True
     assert cfg.filters.treat_min_detected_replicates == 2
     assert cfg.filters.control_max_tpm == 0.5

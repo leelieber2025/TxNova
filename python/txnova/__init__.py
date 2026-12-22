@@ -2,7 +2,7 @@
 
 from txnova.errors import TxNovaError
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 USER_AGENT = f"txnova/{__version__}"
 
 

@@ -37,12 +37,96 @@ pub struct WorkPlan {
 pub fn available_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        parse_meminfo_available(&fs::read_to_string("/proc/meminfo").ok()?)
+        let host = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_meminfo_available(&s));
+        let cgroup = cgroup_available_bytes();
+        let slurm = slurm_mem_bytes_from_env();
+        [host, cgroup, slurm].into_iter().flatten().min()
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+/// Read cgroup v2 (`memory.max` - `memory.current`) or cgroup v1
+/// (`memory.limit_in_bytes` - `memory.usage_in_bytes`) available memory.
+#[cfg(target_os = "linux")]
+fn cgroup_available_bytes() -> Option<u64> {
+    if let (Ok(max_s), Ok(cur_s)) = (
+        fs::read_to_string("/sys/fs/cgroup/memory.max"),
+        fs::read_to_string("/sys/fs/cgroup/memory.current"),
+    ) {
+        if let Some(avail) = parse_cgroup_v2_available(&max_s, &cur_s) {
+            return Some(avail);
+        }
+    }
+    if let (Ok(lim_s), Ok(use_s)) = (
+        fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ) {
+        if let Some(avail) = parse_cgroup_v1_available(&lim_s, &use_s) {
+            return Some(avail);
+        }
+    }
+    None
+}
+
+pub fn parse_cgroup_v2_available(max_text: &str, current_text: &str) -> Option<u64> {
+    let max_s = max_text.trim();
+    if max_s.is_empty() || max_s == "max" {
+        return None;
+    }
+    let max_b: u64 = max_s.parse().ok()?;
+    let cur_b: u64 = current_text.trim().parse().ok()?;
+    Some(max_b.saturating_sub(cur_b))
+}
+
+pub fn parse_cgroup_v1_available(limit_text: &str, usage_text: &str) -> Option<u64> {
+    let lim_b: u64 = limit_text.trim().parse().ok()?;
+    // cgroup v1 uses a huge sentinel (~PAGE_ALIGN(LONG_MAX), > 1 EiB) for unlimited.
+    if lim_b >= (1u64 << 60) {
+        return None;
+    }
+    let use_b: u64 = usage_text.trim().parse().ok()?;
+    Some(lim_b.saturating_sub(use_b))
+}
+
+#[cfg(target_os = "linux")]
+fn slurm_mem_bytes_from_env() -> Option<u64> {
+    parse_slurm_mem_bytes(
+        std::env::var("SLURM_MEM_PER_NODE").ok().as_deref(),
+        std::env::var("SLURM_MEM_PER_CPU").ok().as_deref(),
+        std::env::var("SLURM_CPUS_PER_TASK").ok().as_deref(),
+    )
+}
+
+pub fn parse_slurm_mem_bytes(
+    mem_per_node_mb: Option<&str>,
+    mem_per_cpu_mb: Option<&str>,
+    cpus_per_task: Option<&str>,
+) -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    if let Some(s) = mem_per_node_mb {
+        if let Ok(mb) = s.trim().parse::<u64>() {
+            if mb > 0 {
+                return Some(mb.saturating_mul(MIB));
+            }
+        }
+    }
+    if let Some(s) = mem_per_cpu_mb {
+        if let Ok(mb) = s.trim().parse::<u64>() {
+            if mb > 0 {
+                let cpus = cpus_per_task
+                    .and_then(|c| c.trim().parse::<u64>().ok())
+                    .filter(|&c| c > 0)
+                    .unwrap_or(1);
+                return Some(mb.saturating_mul(cpus).saturating_mul(MIB));
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_meminfo_available(text: &str) -> Option<u64> {
@@ -362,5 +446,31 @@ Cached:          1500000 kB
     fn limiter_runs_all_jobs() {
         let out = run_bam_jobs(2, 5, |i| Ok(i * 10)).unwrap();
         assert_eq!(out, vec![0, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn cgroup_and_slurm_parsers() {
+        assert_eq!(parse_cgroup_v2_available("max\n", "100\n"), None);
+        assert_eq!(
+            parse_cgroup_v2_available("8589934592\n", "2147483648\n"),
+            Some(6 * GIB)
+        );
+        assert_eq!(
+            parse_cgroup_v1_available("9223372036854771712\n", "1000\n"),
+            None
+        );
+        assert_eq!(
+            parse_cgroup_v1_available("4294967296\n", "1073741824\n"),
+            Some(3 * GIB)
+        );
+        assert_eq!(
+            parse_slurm_mem_bytes(Some("8192"), None, None),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            parse_slurm_mem_bytes(None, Some("2048"), Some("4")),
+            Some(8 * GIB)
+        );
+        assert_eq!(parse_slurm_mem_bytes(None, None, None), None);
     }
 }
